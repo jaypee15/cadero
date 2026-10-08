@@ -1,8 +1,11 @@
 import { accessSync, constants } from "node:fs";
 import { join } from "node:path";
 import * as pty from "node-pty";
+import { resolveRealBinary } from "./resolveBinary.js";
 
 export interface PtySession {
+  /** OS pid of the agent process (take over and status need it). */
+  readonly pid: number;
   onData(cb: (chunk: string) => void): void;
   onExit(cb: (code: number) => void): void;
   write(input: string): void;
@@ -16,9 +19,16 @@ export interface PtyOptions {
   cwd: string;
   cols?: number;
   rows?: number;
+  /**
+   * Base environment (default: this process's). The daemon passes the
+   * launcher's env so agents see the user's PATH, not the service's.
+   */
+  env?: NodeJS.ProcessEnv;
+  /** Added on top of the base env (e.g. CADERO_SESSION). */
+  extraEnv?: Record<string, string>;
 }
 
-function resolveOnPath(command: string): string | null {
+function resolveOnPath(command: string, pathEnv: string | undefined): string | null {
   if (command.includes("/")) {
     try {
       accessSync(command, constants.X_OK);
@@ -27,7 +37,7 @@ function resolveOnPath(command: string): string | null {
       return null;
     }
   }
-  for (const dir of (process.env.PATH ?? "").split(":")) {
+  for (const dir of (pathEnv ?? "").split(":")) {
     if (!dir) continue;
     const candidate = join(dir, command);
     try {
@@ -41,7 +51,8 @@ function resolveOnPath(command: string): string | null {
 }
 
 export function createPtySession(opts: PtyOptions): PtySession {
-  if (!resolveOnPath(opts.command)) {
+  const baseEnv = opts.env ?? process.env;
+  if (!resolveOnPath(opts.command, baseEnv.PATH)) {
     throw new Error(
       `agent '${opts.command}' failed to start; is it installed and on PATH?`,
     );
@@ -55,9 +66,10 @@ export function createPtySession(opts: PtyOptions): PtySession {
       rows: opts.rows ?? 24,
       cwd: opts.cwd,
       env: {
-        ...process.env,
+        ...baseEnv,
         FORCE_COLOR: "3",
         CADERO_ACTIVE: "true",
+        ...(opts.extraEnv ?? {}),
       } as { [key: string]: string },
     });
   } catch {
@@ -76,6 +88,7 @@ export function createPtySession(opts: PtyOptions): PtySession {
   });
 
   return {
+    pid: proc.pid,
     onData(cb) {
       dataCbs.push(cb);
     },

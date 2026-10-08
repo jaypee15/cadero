@@ -52,4 +52,18 @@ describe("createPtySession", () => {
       createPtySession({ command: "definitely-not-a-real-agent-xyz", cwd: process.cwd() }),
     ).toThrow(/failed to start/);
   });
+
+  it("uses the given base env plus extra env, and exposes the pid", async () => {
+    const session = createPtySession({
+      command: "/bin/bash",
+      args: ["-c", 'printf "v=%s x=%s" "$CADERO_TEST_BASE" "$CADERO_SESSION"'],
+      cwd: process.cwd(),
+      env: { PATH: "/usr/bin:/bin", CADERO_TEST_BASE: "from-launcher" },
+      extraEnv: { CADERO_SESSION: "s_abc123" },
+    });
+    expect(session.pid).toBeGreaterThan(0);
+    const buffer = await untilContains(session, "x=s_abc123");
+    expect(buffer).toContain("v=from-launcher x=s_abc123");
+    session.kill();
+  });
 });
