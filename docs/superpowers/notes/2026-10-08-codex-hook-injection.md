@@ -4,6 +4,10 @@ Date: 2026-10-08. Codex version: `codex-cli 0.148.0`. Method: `codex exec` (non-
 
 **Verdict: SUPPORTED WITH TRUST PROMPT** (hooks injected via `-c` are accepted and fire, but are skipped as untrusted unless `--dangerously-bypass-hook-trust` is passed; see Trust.)
 
+Without `--dangerously-bypass-hook-trust` the injected hooks are silently skipped (no prompt observed under `exec`), so a launcher must either pass the flag or get no hooks; the interactive TUI trust prompt is unconfirmed.
+
+**Invocation differs from Plan 3.** The tested invocation was `codex exec` with `-c approval_policy=...`, `-s`, `-m`, `--skip-git-repo-check`; Plan 3 will launch interactive `codex` with `-a`. Hook behaviour (firing, trust prompt, coexistence with the TUI approval prompt) must be re-verified in the TUI in Plan 3.
+
 ## Docs (https://developers.openai.com/codex/hooks, now redirects to learn.chatgpt.com/docs/hooks)
 
 - Inline shape: `[[hooks.PermissionRequest]]` (optional `matcher = "^Bash$"`) with `[[hooks.PermissionRequest.hooks]]` handlers: `type="command"`, `command`, `timeout`, `statusMessage`.
@@ -24,7 +28,7 @@ codex exec --skip-git-repo-check --dangerously-bypass-hook-trust -m gpt-5.5 \
   'create a file named spike.txt containing hi'
 ```
 
-(`-m gpt-5.5` was needed only because the user's default `gpt-5.6-sol` is rejected for this ChatGPT account; unrelated to hooks. The flag `-a untrusted` from the brief is `-c approval_policy="untrusted"` under `exec`.)
+(`-m gpt-5.5` is account-specific and optional: it was needed only because the user's default `gpt-5.6-sol` is rejected for this ChatGPT account; unrelated to hooks. The flag `-a untrusted` from the brief is `-c approval_policy="untrusted"` under `exec`.)
 
 ## Attempts
 
@@ -59,7 +63,9 @@ With the hook returning no decision, Codex proceeded to its normal approval path
 
 - Without the bypass flag, `-c`-injected hooks are skipped silently in `exec` (no prompt possible). Whether the interactive TUI shows a review/trust prompt for session-flag hooks was not observed.
 - Persisting trust requires writing `hooks.state."<key>".trusted_hash` to config.toml, which violates the no-config-edit rule; the hash/key algorithm is undocumented, so pre-seeding it via `-c` was not attempted.
-- Practical path for Plan 3: pass `--dangerously-bypass-hook-trust` on the launch command (per-invocation, persists nothing). Scope is all enabled hooks for that invocation, including the user's own; acceptable only since the launcher controls the session. Confirm the flag also works on the top-level interactive `codex` (it is listed in `codex --help`, but untested there).
+- Security scope of `--dangerously-bypass-hook-trust`: it persists nothing, but it auto-trusts EVERY enabled hook in that run, not just Cadero's: the user's own config hooks and any project/repo-level `.codex` hooks. Per the hooks docs (https://developers.openai.com/codex/hooks, redirecting to https://learn.chatgpt.com/docs/hooks), hook discovery covers `~/.codex/hooks.json`, `<repo>/.codex/hooks.json` and inline `[hooks]` tables in config layers at `~/.codex/` and `<repo>/.codex/`; project-local hooks load only when the `.codex/` layer is trusted, and the flag is documented as running "enabled hooks without requiring persisted hook trust". Whether the flag also overrides project-layer trust itself was not tested.
+- **Controller ruling:** Cadero must NOT pass this flag by default, because launching in a malicious repo would run that repo's hooks unreviewed. Plan 3 must design a trust path (one-time user trust of Cadero's hook, or basic mode for Codex approvals).
+- The flag is listed in `codex --help` but untested on interactive `codex`.
 
 ## Config untouched
 
