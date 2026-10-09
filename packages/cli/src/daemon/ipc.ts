@@ -21,6 +21,7 @@ export const SessionInfoSchema = z.object({
 });
 
 export const ClientMessageSchema = z.discriminatedUnion("t", [
+  z.object({ t: z.literal("machine-changed") }),
   z.object({ t: z.literal("hello"), version: z.string(), protocol: z.number().int() }),
   z.object({
     t: z.literal("create"),
@@ -46,6 +47,7 @@ export const DaemonMessageSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("exit"), code: z.number().int() }),
   z.object({ t: z.literal("sessions"), sessions: z.array(SessionInfoSchema) }),
   z.object({ t: z.literal("error"), message: z.string() }),
+  z.object({ t: z.literal("ok") }),
 ]);
 
 export type SessionInfo = z.infer<typeof SessionInfoSchema>;

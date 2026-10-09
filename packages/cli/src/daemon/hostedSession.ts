@@ -36,6 +36,8 @@ export class HostedSession {
   readonly startedAt: number;
   private readonly opts: HostedSessionOptions;
   private readonly clients = new Set<HostedClient>();
+  /** Remote viewers (the phone bridge): see output and exit, never size the PTY. */
+  private readonly observers = new Set<HostedClient>();
   private pty: PtySession | undefined;
   private scrollback = "";
   private readonly modes = new TerminalModeTracker();
@@ -74,13 +76,16 @@ export class HostedSession {
       this.scrollback = safeTruncate(this.scrollback + chunk, HostedSession.SCROLLBACK_LIMIT);
       this.modes.push(chunk);
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
+      for (const observer of [...this.observers]) this.deliver(observer, { t: "output", data: chunk }, this.observers);
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
       this.exited = true;
       this.clearNudge();
       for (const client of [...this.clients]) this.deliver(client, { t: "exit", code });
+      for (const observer of [...this.observers]) this.deliver(observer, { t: "exit", code }, this.observers);
       this.clients.clear();
+      this.observers.clear();
       this.pty = undefined;
       this.opts.onExit?.(code);
     });
@@ -132,18 +137,42 @@ export class HostedSession {
    * A client whose socket died must not break delivery to the others or throw
    * out of the node-pty callback (which would kill the daemon and every agent).
    */
-  private deliver(client: HostedClient, msg: DaemonMessage): boolean {
+  private deliver(client: HostedClient, msg: DaemonMessage, set: Set<HostedClient> = this.clients): boolean {
     try {
       client.send(msg);
       return true;
     } catch {
-      this.clients.delete(client);
+      set.delete(client);
       return false;
     }
   }
 
   detach(client: HostedClient): void {
     this.clients.delete(client);
+  }
+
+  observe(client: HostedClient): void {
+    if (!this.exited) this.observers.add(client);
+  }
+
+  unobserve(client: HostedClient): void {
+    this.observers.delete(client);
+  }
+
+  get deskAttached(): boolean {
+    return this.clients.size > 0;
+  }
+
+  /** The same sanitized replay a reattaching desk terminal gets. */
+  remoteReplay(): string {
+    return this.replay();
+  }
+
+  /** Desk-first (spec): a remote viewer may size the PTY only while no desk terminal is attached. */
+  remoteResize(cols: number, rows: number): boolean {
+    if (this.clients.size > 0 || this.exited) return false;
+    this.resize(cols, rows);
+    return true;
   }
 
   write(data: string): void {

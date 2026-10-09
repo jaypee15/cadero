@@ -74,3 +74,8 @@ describe("message schemas", () => {
     });
   });
 });
+
+it("parses machine-changed and ok", () => {
+  expect(parseClientMessage({ t: "machine-changed" })).toEqual({ t: "machine-changed" });
+  expect(parseDaemonMessage({ t: "ok" })).toEqual({ t: "ok" });
+});

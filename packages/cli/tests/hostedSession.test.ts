@@ -238,3 +238,46 @@ describe("HostedSession", () => {
     }
   });
 });
+
+describe("HostedSession observers", () => {
+  it("delivers output and exit to observers without attaching or resizing", async () => {
+    const session = bashSession('printf "hello\\n"; read l; printf "got=[%s]\\n" "$l"; exit 4');
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until((c) => c.output().includes("hello"));
+    expect(observer.messages.some((m) => m.t === "attached")).toBe(false);
+    expect(session.info().attachedClients).toBe(0);
+    expect(session.deskAttached).toBe(false);
+    session.write("x\r");
+    await observer.until((c) => c.messages.some((m) => m.t === "exit"));
+    expect(observer.messages.find((m) => m.t === "exit")).toEqual({ t: "exit", code: 4 });
+  });
+
+  it("applies a remote resize only while no desk terminal is attached", async () => {
+    const session = bashSession('f() { printf "size=%s\\n" "$(stty size)"; }; trap f WINCH; printf "armed\\n"; while true; do sleep 0.1; done');
+    session.start();
+    const desk = new RecordingClient();
+    session.attach(desk, 100, 30);
+    await desk.until((c) => c.output().includes("armed"));
+    expect(session.remoteResize(50, 20)).toBe(false); // desk wins
+    session.detach(desk);
+    expect(session.deskAttached).toBe(false);
+    const observer = new RecordingClient();
+    session.observe(observer);
+    expect(session.remoteResize(50, 20)).toBe(true);
+    await observer.until((c) => c.output().includes("size=20 50"));
+    session.kill();
+  });
+
+  it("gives remote viewers the sanitized replay", async () => {
+    const session = bashSession('printf "\\033[c early\\n"; sleep 5');
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until((c) => c.output().includes("early"));
+    expect(session.remoteReplay()).toContain("early");
+    expect(session.remoteReplay()).not.toContain("\u001b[c");
+    session.kill();
+  });
+});

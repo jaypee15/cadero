@@ -231,3 +231,46 @@ describe("DaemonServer", () => {
     await b.until((c) => c.messages.some((m) => m.t === "sessions"));
   });
 });
+
+describe("DaemonServer lifecycle hooks", () => {
+  it("reports started, desk and ended changes and exposes sessions", async () => {
+    const paths = tempPaths();
+    const changes: string[] = [];
+    const server = await startServer(paths, {
+      onChange: (c) => changes.push(c.type === "started" ? `started:${c.session.id}` : `${c.type}:${c.id}`),
+    });
+    const client = await TestClient.open(paths);
+    client.send(bashCreate('printf "ready\\n"; read l; exit 2'));
+    await client.until((c) => c.output().includes("ready"));
+    expect(server.listSessions().map((s) => s.id)).toEqual(["s_1"]);
+    expect(server.getSession("s_1")?.deskAttached).toBe(true);
+    client.close();
+    const watcher = await TestClient.open(paths);
+    watcher.send({ t: "list" });
+    await watcher.until((c) => c.messages.some((m) => m.t === "sessions"));
+    server.getSession("s_1")!.write("x\r");
+    const start = Date.now();
+    while (!changes.includes("ended:s_1") && Date.now() - start < 5000) await new Promise((r) => setTimeout(r, 20));
+    expect(changes).toEqual(["started:s_1", "desk:s_1", "desk:s_1", "ended:s_1"]);
+    expect(server.getSession("s_1")).toBeUndefined();
+  });
+
+  it("answers machine-changed with ok and calls the hook", async () => {
+    const paths = tempPaths();
+    let calls = 0;
+    await startServer(paths, { onMachineChanged: () => calls++ });
+    const client = await TestClient.open(paths);
+    client.send({ t: "machine-changed" });
+    await client.until((c) => c.messages.length > 0);
+    expect(client.messages[0]).toEqual({ t: "ok" });
+    expect(calls).toBe(1);
+  });
+
+  it("survives an onChange listener that throws", async () => {
+    const paths = tempPaths();
+    await startServer(paths, { onChange: () => { throw new Error("listener bug"); } });
+    const client = await TestClient.open(paths);
+    client.send(bashCreate('printf "still-fine\\n"; sleep 5'));
+    await client.until((c) => c.output().includes("still-fine"));
+  });
+});

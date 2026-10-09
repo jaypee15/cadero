@@ -18,6 +18,11 @@ export class DaemonAlreadyRunningError extends Error {
   }
 }
 
+export type DaemonChange =
+  | { type: "started"; session: HostedSession }
+  | { type: "ended"; id: string; code: number }
+  | { type: "desk"; id: string };
+
 export interface DaemonServerOptions {
   paths: DaemonPaths;
   version: string;
@@ -25,6 +30,10 @@ export interface DaemonServerOptions {
   newId?: () => string;
   /** A newer launcher connected while nothing is running: restart to upgrade. */
   onVersionMismatch?: () => void;
+  /** Session lifecycle for the phone bridge (started, desk attach/detach, ended). */
+  onChange?: (change: DaemonChange) => void;
+  /** `cadero pair` changed the machine identity: reconnect the phone bridge. */
+  onMachineChanged?: () => void;
   log?: (line: string) => void;
 }
 
@@ -78,6 +87,23 @@ export class DaemonServer {
 
   sessionCount(): number {
     return this.sessions.size;
+  }
+
+  listSessions(): HostedSession[] {
+    return [...this.sessions.values()];
+  }
+
+  getSession(id: string): HostedSession | undefined {
+    return this.sessions.get(id);
+  }
+
+  /** A listener bug must never take the daemon (and every agent) down. */
+  private notify(change: DaemonChange): void {
+    try {
+      this.opts.onChange?.(change);
+    } catch (err) {
+      this.opts.log?.(`onChange listener failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   async listen(): Promise<void> {
@@ -180,9 +206,12 @@ export class DaemonServer {
       },
     };
     const bind = (session: HostedSession, cols: number, rows: number) => {
-      bound?.detach(client);
+      const previous = bound;
+      previous?.detach(client);
       bound = session;
       session.attach(client, cols, rows);
+      if (previous && previous !== session) this.notify({ type: "desk", id: previous.id });
+      this.notify({ type: "desk", id: session.id });
     };
 
     socket.on("data", (chunk) => {
@@ -204,8 +233,10 @@ export class DaemonServer {
     });
     const cleanup = () => {
       this.sockets.delete(socket);
-      bound?.detach(client); // window closed: the agent keeps running
+      const was = bound;
+      was?.detach(client); // window closed: the agent keeps running
       bound = undefined;
+      if (was) this.notify({ type: "desk", id: was.id });
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
@@ -242,6 +273,7 @@ export class DaemonServer {
           spawn: this.opts.spawn,
           onExit: (code) => {
             this.sessions.delete(id);
+            this.notify({ type: "ended", id, code });
             this.opts.log?.(`session ${id} exited with code ${code}`);
           },
         });
@@ -252,6 +284,7 @@ export class DaemonServer {
           return;
         }
         this.sessions.set(id, session);
+        this.notify({ type: "started", session });
         this.opts.log?.(`session ${id} started: ${msg.agent} in ${msg.cwd}`);
         bind(session, msg.cols, msg.rows);
         return;
@@ -263,6 +296,15 @@ export class DaemonServer {
           return;
         }
         bind(session, msg.cols, msg.rows);
+        return;
+      }
+      case "machine-changed": {
+        try {
+          this.opts.onMachineChanged?.();
+        } catch (err) {
+          this.opts.log?.(`onMachineChanged failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        client.send({ t: "ok" });
         return;
       }
       case "input":
