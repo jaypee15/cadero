@@ -322,3 +322,50 @@ describe("createMachineStore (real relay, machine room)", () => {
     );
   });
 });
+
+describe("createMachineStore restore/pair races (fake socket)", () => {
+  const fakeSocket = (): SocketLike => ({
+    connect: () => Promise.resolve(),
+    send: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+  });
+  const A = { roomId: "mach_aaaaaaaaaaaaaaaa", relayUrl: "http://r", key: "A".repeat(43), label: "A", addedAt: 1 };
+  const B = { relay: "http://r", room: "mach_bbbbbbbbbbbbbbbb", key: "B".repeat(43), label: "B" };
+
+  it("a pairing started before restore resolves keeps the stored machines", async () => {
+    const storage = createMemoryMachineStorage([A]);
+    const store = createMachineStore({ socketFactory: fakeSocket, storage });
+    const restoring = store.restore("token");
+    await store.addMachine(B, "token");
+    await restoring;
+    expect((await storage.load()).map((m) => m.roomId).sort()).toEqual([A.roomId, B.room]);
+    expect(store.getSnapshot().machines.map((m) => m.roomId).sort()).toEqual([A.roomId, B.room]);
+  });
+
+  it("a pairing before any restore keeps the stored machines, and a later restore connects them", async () => {
+    const storage = createMemoryMachineStorage([A]);
+    const connected: string[] = [];
+    const store = createMachineStore({
+      socketFactory: (opts) => {
+        connected.push(opts.roomId);
+        return fakeSocket();
+      },
+      storage,
+    });
+    await store.addMachine(B, "token");
+    expect((await storage.load()).map((m) => m.roomId).sort()).toEqual([A.roomId, B.room]);
+    expect(connected).toEqual([B.room]); // A was loaded signed-out, not connected
+    await store.restore("token");
+    await until(() => connected.includes(A.roomId), "stored machine connects on restore");
+    expect((await storage.load()).map((m) => m.roomId).sort()).toEqual([A.roomId, B.room]);
+  });
+
+  it("a removal during restore is not undone by the restore", async () => {
+    const storage = createMemoryMachineStorage([A]);
+    const store = createMachineStore({ socketFactory: fakeSocket, storage });
+    void store.restore("token");
+    await store.removeMachine(A.roomId);
+    expect(await storage.load()).toEqual([]);
+    expect(store.getSnapshot().machines).toEqual([]);
+  });
+});

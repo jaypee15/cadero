@@ -82,7 +82,7 @@ export function CaderoApp({
   useEffect(() => {
     bindTerminal.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot.activeId, machineSnap.active?.roomId, machineSnap.active?.sessionId]);
+  }, [snapshot.activeId, machineSnap.active?.roomId, machineSnap.active?.sessionId, machineMode]);
 
   const handleTerminalReady = useCallback((api: TerminalApi) => {
     termRef.current = api;
@@ -92,13 +92,16 @@ export function CaderoApp({
   // Latest phone terminal dimensions, sent to each room on join/gap and
   // whenever the viewport refits (rotation, keyboard). Trailing-debounced.
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const machineModeRef = useRef(machineMode);
+  machineModeRef.current = machineMode;
   const handleTerminalResize = useCallback(
     (dims: { cols: number; rows: number }) => {
       store.setTermDims(dims);
       machineStore.setTermDims(dims);
       if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = setTimeout(() => {
-        if (machineStore.getSnapshot().active) machineStore.sendResize();
+        // Same predicate as the sink owner, so resizes follow what is shown.
+        if (machineModeRef.current) machineStore.sendResize();
         else
           void store.sendResize().catch(() => {
             /* resize frames dropped during a reconnect gap are harmless */
@@ -134,6 +137,9 @@ export function CaderoApp({
           setMachinesOpen(true);
           return;
         }
+        // The new legacy room becomes active: leave any machine session so
+        // the terminal and prompt follow it.
+        machineStore.setActive(null);
         await store.addSession(parsed, token);
         setError(null);
         setPairingOpen(false);

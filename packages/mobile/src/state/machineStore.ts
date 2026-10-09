@@ -84,6 +84,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
   let termDims: { cols: number; rows: number } | undefined;
   let sink: TerminalSink | null = null;
   let snapshot: MachineSnapshot = { machines: [], active: null };
+  let restoring: Promise<void> | null = null;
 
   function commit(): void {
     snapshot = {
@@ -261,6 +262,16 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     resyncActive(rt);
   }
 
+  // Stored machines must be in memory before any write, or persist() would
+  // overwrite storage with a partial list. Without a prior restore, load
+  // them signed-out; a later restore(token) connects them.
+  // Every caller awaits the one shared promise, so concurrent add/remove
+  // calls resume in the order they were made.
+  function ensureLoaded(): Promise<void> {
+    if (!restoring) void store.restore(null).catch(() => undefined);
+    return restoring!;
+  }
+
   const store: MachineStore = {
     subscribe(listener) {
       listeners.add(listener);
@@ -269,16 +280,38 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     getSnapshot() {
       return snapshot;
     },
-    async restore(token) {
-      for (const stored of await storage.load()) {
-        if (runtimes.has(stored.roomId)) continue;
-        const rt: MachineRuntime = { stored, phase: "signed-out", sessions: new Map(), socket: null };
-        runtimes.set(stored.roomId, rt);
-        if (token) void connect(rt, token).catch(() => undefined);
-      }
-      commit();
+    restore(token) {
+      const run = (async () => {
+        const loaded = await storage.load();
+        const loadedIds = new Set(loaded.map((s) => s.roomId));
+        // Machines already in memory (paired before the load finished) win
+        // over their stored copy; the merged list is written back so a
+        // concurrent pairing can never shrink storage to just itself.
+        let changed = [...runtimes.keys()].some((id) => !loadedIds.has(id));
+        for (const stored of loaded) {
+          const known = runtimes.get(stored.roomId);
+          if (known) {
+            if (known.stored.key !== stored.key || known.stored.label !== stored.label) changed = true;
+            // Loaded earlier without a token (see ensureLoaded): connect now.
+            if (token && known.phase === "signed-out" && !known.socket) {
+              void connect(known, token).catch(() => undefined);
+            }
+            continue;
+          }
+          const rt: MachineRuntime = { stored, phase: "signed-out", sessions: new Map(), socket: null };
+          runtimes.set(stored.roomId, rt);
+          if (token) void connect(rt, token).catch(() => undefined);
+        }
+        if (changed) persist();
+        commit();
+      })();
+      restoring = run.catch(() => undefined);
+      return run;
     },
     async addMachine(parsed, token) {
+      // Let the stored list land first (in-flight restore, or a load of our
+      // own) so its machines are part of the list this pairing persists.
+      await ensureLoaded();
       const existing = runtimes.get(parsed.room);
       if (existing) {
         // Re-scanning the same machine (e.g. after --rotate kept the room): refresh key/label.
@@ -304,6 +337,8 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       await connect(rt, token);
     },
     async removeMachine(roomId) {
+      // A restore landing after the removal would bring the machine back.
+      await ensureLoaded();
       const rt = runtimes.get(roomId);
       if (!rt) return;
       if (rt.offlineTimer) clearTimeout(rt.offlineTimer);

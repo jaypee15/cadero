@@ -69,11 +69,22 @@ function harness(stored: StoredMachine[] = [STORED]) {
     };
   };
   const store = createSessionStore({ socketFactory: fakeFactory(legacySockets) });
+  const storage = createMemoryMachineStorage(stored);
   const machineStore = createMachineStore({
     socketFactory: fakeFactory(machineSockets),
-    storage: createMemoryMachineStorage(stored),
+    storage,
   });
-  return { store, machineStore, machineSockets, legacySockets };
+  return { store, machineStore, machineSockets, legacySockets, storage };
+}
+
+// Brings the stored machine online and opens its "cadence" session.
+async function openMachineSession(machineSockets: FakeSocket[]): Promise<FakeSocket> {
+  await waitFor(() => expect(machineSockets).toHaveLength(1));
+  const socket = machineSockets[0];
+  deliver(socket, STATE);
+  fireEvent.click(await screen.findByRole("button", { name: /cadence/ }));
+  await screen.findByText("cadence · MacBook");
+  return socket;
 }
 
 function sentFor(socket: FakeSocket, name: string): WireEvent[] {
@@ -212,5 +223,79 @@ describe("machines flow", () => {
     await waitFor(() => expect(machineSockets).toHaveLength(1));
     expect(legacySockets).toHaveLength(0);
     expect(sessionStorage.getItem("cadero_pairing_stash")).toBeNull();
+  });
+
+  it("keeps already-paired machines in storage when a deep link pairs another during restore", async () => {
+    sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
+    const { store, machineStore, machineSockets, storage } = harness([STORED]);
+    const second = "mach_fedcba9876543210";
+    const payload = `cadero://p?r=http%3A%2F%2Frelay.test&m=${second}&k=${"B".repeat(43)}&l=Studio&t=m`;
+    window.location.hash = `#pair=${encodeURIComponent(payload)}`;
+    render(<CaderoApp store={store} machineStore={machineStore} />);
+
+    await waitFor(() => expect(machineSockets).toHaveLength(2));
+    await waitFor(async () => {
+      const saved = await storage.load();
+      expect(saved.map((m) => m.roomId).sort()).toEqual([ROOM, second]);
+    });
+    expect(await screen.findByText("Studio")).toBeDefined();
+    expect(screen.getByText("MacBook")).toBeDefined();
+  });
+
+  it("pairing a legacy session from a machine session switches the view to the new session", async () => {
+    sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
+    const { store, machineStore, machineSockets, legacySockets } = harness();
+    render(<CaderoApp store={store} machineStore={machineStore} />);
+    await openMachineSession(machineSockets);
+
+    fireEvent.click(screen.getByRole("button", { name: "Machines" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Pair a computer" }));
+    fireEvent.click(await screen.findByRole("button", { name: /advanced/i }));
+    fireEvent.change(screen.getByPlaceholderText(/paste the pairing payload/i), {
+      target: { value: `cadero://p?r=http%3A%2F%2Frelay.test&m=room_legacy01&k=${"C".repeat(43)}` },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /pair manually/i }));
+
+    await waitFor(() => expect(legacySockets).toHaveLength(1));
+    await waitFor(() => expect(machineStore.getSnapshot().active).toBeNull());
+    await waitFor(() =>
+      expect(screen.getByTestId("tab-room_legacy01").getAttribute("aria-selected")).toBe("true"),
+    );
+    expect(screen.queryByText("cadence · MacBook")).toBeNull();
+  });
+
+  it("streams reach the terminal only while their view is active (legacy → machine → legacy)", async () => {
+    sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
+    const { store, machineStore, machineSockets, legacySockets } = harness();
+    await store.addSession({ relay: "http://relay.test", room: "room_legacy01", key: "C".repeat(43) }, "cadero_abc");
+    const legacy = legacySockets[0];
+    const legacyData = (chunk: string) =>
+      deliver(legacy, { event: "TERMINAL_DATA", meta: { session_id: "s" }, payload: { chunk } });
+    const machineData = (socket: FakeSocket, chunk: string) =>
+      deliver(socket, { event: "TERMINAL_DATA", meta: { session_id: SESSION }, payload: { chunk } });
+    const shown = (marker: string) => writes.some((w) => w.includes(marker));
+
+    render(<CaderoApp store={store} machineStore={machineStore} />);
+    // Legacy tab active: its stream is shown.
+    legacyData("LEGACY-1");
+    await waitFor(() => expect(shown("LEGACY-1")).toBe(true));
+
+    // Machine session active: only the machine stream reaches the terminal.
+    fireEvent.click(screen.getByRole("button", { name: "Machines" }));
+    const socket = await openMachineSession(machineSockets);
+    writes.length = 0;
+    legacyData("LEGACY-2");
+    machineData(socket, "MACH-1");
+    await waitFor(() => expect(shown("MACH-1")).toBe(true));
+    expect(shown("LEGACY-2")).toBe(false);
+
+    // Back on the legacy tab: the machine stream stops, the legacy one resumes.
+    fireEvent.click(screen.getByTestId("tab-room_legacy01"));
+    await waitFor(() => expect(screen.queryByText("cadence · MacBook")).toBeNull());
+    writes.length = 0;
+    machineData(socket, "MACH-2");
+    legacyData("LEGACY-3");
+    await waitFor(() => expect(shown("LEGACY-3")).toBe(true));
+    expect(shown("MACH-2")).toBe(false);
   });
 });
