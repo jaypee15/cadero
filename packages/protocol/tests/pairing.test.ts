@@ -87,3 +87,31 @@ describe("parsePairingPayload (protocol)", () => {
     expect(() => parsePairingPayload(payload)).toThrow("not a cadero pairing payload");
   });
 });
+
+describe("machine pairing payloads", () => {
+  const key = "A".repeat(43);
+
+  it("parses the compact machine form", () => {
+    expect(parsePairingPayload(`cadero://p?r=cadero.dev&m=mach_0123456789abcdef&k=${key}&l=MacBook&t=m`)).toEqual({
+      relay: "https://cadero.dev",
+      room: "mach_0123456789abcdef",
+      key,
+      label: "MacBook",
+      kind: "machine",
+    });
+  });
+
+  it("parses the long machine form", () => {
+    const parsed = parsePairingPayload(
+      `cadero://pair?v=1&relay=https%3A%2F%2Fcadero.dev&room=mach_0123456789abcdef&key=${key}&kind=machine`,
+    );
+    expect(parsed.kind).toBe("machine");
+  });
+
+  it("keeps legacy payloads kind-less and rejects unknown kinds", () => {
+    expect(parsePairingPayload(`cadero://p?r=cadero.dev&m=room_1&k=${key}`)).not.toHaveProperty("kind");
+    expect(() => parsePairingPayload(`cadero://p?r=cadero.dev&m=room_1&k=${key}&t=x`)).toThrow(
+      "not a cadero pairing payload",
+    );
+  });
+});

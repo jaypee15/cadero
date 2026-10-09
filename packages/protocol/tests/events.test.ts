@@ -81,3 +81,32 @@ describe("wire event schema rejections", () => {
     expect(result.success).toBe(false);
   });
 });
+
+describe("machine events", () => {
+  it("accepts a machine state with sessions", () => {
+    const parsed = WireEventSchema.safeParse({
+      event: "MACHINE_STATE",
+      meta: { session_id: "machine" },
+      payload: {
+        machine: { label: "MacBook" },
+        sessions: [
+          { id: "s_ab12cd", agent: "claude", cwd: "/w/cadence", title: "cadence", started_at: 1, desk_attached: true },
+        ],
+      },
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it("accepts a state request and rejects bad sessions", () => {
+    expect(
+      WireEventSchema.safeParse({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "x" }, payload: {} }).success,
+    ).toBe(true);
+    expect(
+      WireEventSchema.safeParse({
+        event: "MACHINE_STATE",
+        meta: { session_id: "machine" },
+        payload: { machine: { label: "M" }, sessions: [{ id: "s_1", agent: "bash", cwd: "/", title: "/", started_at: 1, desk_attached: false }] },
+      }).success,
+    ).toBe(false);
+  });
+});

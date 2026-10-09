@@ -4,6 +4,8 @@ export interface ParsedPairing {
   key: string;
   /** Human label (e.g. "claude · cadence"); absent for legacy payloads. */
   label?: string;
+  /** "machine" for a machine room (`cadero pair`); absent for a single session room. */
+  kind?: "machine";
 }
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -15,6 +17,24 @@ function parseLabel(raw: string | null): string | undefined {
     throw new Error("not a cadero pairing payload");
   }
   return raw;
+}
+
+function parseKind(raw: string | null): "machine" | undefined {
+  if (raw === null) return undefined;
+  if (raw === "m" || raw === "machine") return "machine";
+  throw new Error("not a cadero pairing payload");
+}
+
+function withOptional(
+  base: { relay: string; room: string; key: string },
+  label: string | undefined,
+  kind: "machine" | undefined,
+): ParsedPairing {
+  return {
+    ...base,
+    ...(label !== undefined ? { label } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+  };
 }
 
 export function parsePairingPayload(payload: string): ParsedPairing {
@@ -34,7 +54,8 @@ export function parsePairingPayload(payload: string): ParsedPairing {
       throw new Error("not a cadero pairing payload");
     }
     const label = parseLabel(url.searchParams.get("label"));
-    return label !== undefined ? { relay, room, key, label } : { relay, room, key };
+    const kind = parseKind(url.searchParams.get("kind"));
+    return withOptional({ relay, room, key }, label, kind);
   }
   if (url.protocol === "cadero:" && url.hostname === "p") {
     const rawRelay = url.searchParams.get("r");
@@ -47,7 +68,8 @@ export function parsePairingPayload(payload: string): ParsedPairing {
     // explicit http scheme).
     const relay = rawRelay.includes("://") ? rawRelay : `https://${rawRelay}`;
     const label = parseLabel(url.searchParams.get("l"));
-    return label !== undefined ? { relay, room, key, label } : { relay, room, key };
+    const kind = parseKind(url.searchParams.get("t"));
+    return withOptional({ relay, room, key }, label, kind);
   }
   throw new Error("not a cadero pairing payload");
 }

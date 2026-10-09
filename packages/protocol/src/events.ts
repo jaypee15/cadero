@@ -71,6 +71,34 @@ export const TerminalCatchupRequestSchema = z.object({
   payload: z.object({}).strict(),
 });
 
+// A machine room multiplexes every daemon session; the phone learns which
+// sessions exist (and which have a desk terminal attached) from this list.
+export const MachineSessionSchema = z.object({
+  id: z.string().min(1),
+  agent: z.enum(["claude", "opencode", "codex"]),
+  cwd: z.string(),
+  title: z.string(),
+  started_at: z.number().int().nonnegative(),
+  desk_attached: z.boolean(),
+});
+
+export const MachineStateSchema = z.object({
+  event: z.literal("MACHINE_STATE"),
+  meta: metaSchema,
+  payload: z.object({
+    machine: z.object({ label: z.string().min(1).max(64) }),
+    sessions: z.array(MachineSessionSchema).max(200),
+  }),
+});
+
+// The relay replays nothing, so the phone asks for the list whenever it
+// (re)connects; the daemon also pushes it on every change and connect.
+export const MachineStateRequestSchema = z.object({
+  event: z.literal("MACHINE_STATE_REQUEST"),
+  meta: metaSchema,
+  payload: z.object({}).strict(),
+});
+
 export const WireEventSchema = z.discriminatedUnion("event", [
   TerminalDataSchema,
   InterceptRequiredSchema,
@@ -80,6 +108,8 @@ export const WireEventSchema = z.discriminatedUnion("event", [
   SessionEndedSchema,
   TerminalResizeSchema,
   TerminalCatchupRequestSchema,
+  MachineStateSchema,
+  MachineStateRequestSchema,
 ]);
 
 export type TerminalData = z.infer<typeof TerminalDataSchema>;
@@ -89,4 +119,7 @@ export type ExecuteAgentPrompt = z.infer<typeof ExecuteAgentPromptSchema>;
 export type Heartbeat = z.infer<typeof HeartbeatSchema>;
 export type SessionEnded = z.infer<typeof SessionEndedSchema>;
 export type TerminalResize = z.infer<typeof TerminalResizeSchema>;
+export type MachineSession = z.infer<typeof MachineSessionSchema>;
+export type MachineState = z.infer<typeof MachineStateSchema>;
+export type MachineStateRequest = z.infer<typeof MachineStateRequestSchema>;
 export type WireEvent = z.infer<typeof WireEventSchema>;
