@@ -44,6 +44,12 @@ export interface MachineStoreOptions {
   offlineAfterMs?: number;
   /** Retry delay after a failed first connect (relay unreachable). */
   reconnectMs?: number;
+  /**
+   * The daemon heartbeats every 20s; no frame from it for this long while
+   * online means it is gone (closed lid, crash) even though the phone's relay
+   * link is healthy and reports no gap.
+   */
+  daemonSilentAfterMs?: number;
 }
 
 export interface MachineStore {
@@ -69,6 +75,7 @@ interface MachineRuntime {
   sessions: Map<string, MachineSessionView>;
   socket: SocketLike | null;
   offlineTimer?: ReturnType<typeof setTimeout>;
+  silenceTimer?: ReturnType<typeof setTimeout>;
 }
 
 export function createMachineStore(options: MachineStoreOptions = {}): MachineStore {
@@ -77,6 +84,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
   const terminalLimit = options.terminalLimit ?? 256_000;
   const offlineAfterMs = options.offlineAfterMs ?? 5000;
   const reconnectMs = options.reconnectMs ?? 5000;
+  const daemonSilentAfterMs = options.daemonSilentAfterMs ?? 45000;
 
   const runtimes = new Map<string, MachineRuntime>();
   const listeners = new Set<() => void>();
@@ -129,6 +137,24 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     }, offlineAfterMs);
   }
 
+  function clearTimers(rt: MachineRuntime): void {
+    if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
+    if (rt.silenceTimer) clearTimeout(rt.silenceTimer);
+    rt.offlineTimer = undefined;
+    rt.silenceTimer = undefined;
+  }
+
+  // Any frame from the daemon proves it is there; re-arm the silence window.
+  function noteDaemonAlive(rt: MachineRuntime): void {
+    if (rt.silenceTimer) clearTimeout(rt.silenceTimer);
+    rt.silenceTimer = setTimeout(() => {
+      rt.silenceTimer = undefined;
+      if (runtimes.get(rt.stored.roomId) !== rt || rt.phase !== "online") return;
+      rt.phase = "offline";
+      commit();
+    }, daemonSilentAfterMs);
+  }
+
   function resyncActive(rt: MachineRuntime): void {
     if (!active || active.roomId !== rt.stored.roomId) return;
     const session = rt.sessions.get(active.sessionId);
@@ -144,6 +170,9 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
   function applyState(rt: MachineRuntime, sessions: MachineSession[], label: string): void {
     if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
     rt.offlineTimer = undefined;
+    // Coming back from offline/connecting, whatever the phone asked for while
+    // no daemon was listening (catch-up, resize) was lost: ask again below.
+    const wasOnline = rt.phase === "online";
     rt.phase = "online";
     rt.reason = undefined;
     if (label !== rt.stored.label) {
@@ -153,6 +182,11 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     const listed = new Set(sessions.map((s) => s.id));
     for (const s of sessions) {
       const known = rt.sessions.get(s.id);
+      // Desk-first: the daemon ignored the phone's size while a desk terminal
+      // was attached, so the phone re-sends it once the desk lets go.
+      if (wasOnline && known?.deskAttached && !s.desk_attached && termDims && isActive(rt.stored.roomId, s.id)) {
+        send(rt, { event: "TERMINAL_RESIZE", meta: { session_id: s.id }, payload: termDims });
+      }
       rt.sessions.set(s.id, {
         id: s.id,
         agent: s.agent,
@@ -170,11 +204,21 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         session.endedReason = "session ended";
       }
     }
+    if (!wasOnline) resyncActive(rt);
   }
 
   function handleEvent(rt: MachineRuntime, event: WireEvent): void {
     const roomId = rt.stored.roomId;
     if (runtimes.get(roomId) !== rt) return;
+    noteDaemonAlive(rt);
+    if (rt.phase === "offline" && event.event !== "MACHINE_STATE") {
+      // The daemon spoke after going silent: it is back. Re-sync the view
+      // and refresh the session list, which may have changed meanwhile.
+      rt.phase = "online";
+      resyncActive(rt);
+      requestState(rt);
+      commit();
+    }
     switch (event.event) {
       case "MACHINE_STATE":
         applyState(rt, event.payload.sessions, event.payload.machine.label);
@@ -220,7 +264,9 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         const live = current();
         if (!live) return;
         requestState(live);
-        resyncActive(live);
+        // While offline the state reply (when the daemon answers) re-syncs
+        // the view; doing it here too would replay the terminal twice.
+        if (live.phase === "online") resyncActive(live);
       },
       onClosed: () => {
         const live = current();
@@ -258,8 +304,9 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       await socket.close().catch(() => undefined);
       return;
     }
+    // The daemon's state reply re-syncs the active view (the phase is not
+    // online yet), so nothing is requested twice.
     requestState(rt);
-    resyncActive(rt);
   }
 
   // Stored machines must be in memory before any write, or persist() would
@@ -314,8 +361,8 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       await ensureLoaded();
       const existing = runtimes.get(parsed.room);
       if (existing) {
-        // Re-scanning the same machine (e.g. after --rotate kept the room): refresh key/label.
-        if (existing.offlineTimer) clearTimeout(existing.offlineTimer);
+        // Re-scanning the same machine (e.g. a renamed machine's new QR): refresh key/label.
+        clearTimers(existing);
         runtimes.delete(parsed.room);
         await existing.socket?.close();
       }
@@ -341,7 +388,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       await ensureLoaded();
       const rt = runtimes.get(roomId);
       if (!rt) return;
-      if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
+      clearTimers(rt);
       runtimes.delete(roomId);
       if (active?.roomId === roomId) active = null;
       persist();

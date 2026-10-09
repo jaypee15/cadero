@@ -369,3 +369,109 @@ describe("createMachineStore restore/pair races (fake socket)", () => {
     expect(store.getSnapshot().machines).toEqual([]);
   });
 });
+
+describe("createMachineStore convergence and daemon presence (scripted socket)", () => {
+  const M = { relay: "http://r", room: "mach_cccccccccccccccc", key: "C".repeat(43), label: "Desk" };
+
+  function deskState(attached: boolean): WireEvent {
+    const event = stateEvent([SESSION]);
+    if (event.event === "MACHINE_STATE") event.payload.sessions[0]!.desk_attached = attached;
+    return event;
+  }
+
+  // Drives the store's socket callbacks by hand and records what it sends.
+  async function scripted(extra: { offlineAfterMs?: number; daemonSilentAfterMs?: number } = {}) {
+    let opts: MobileSocketOptions | undefined;
+    const sent: WireEvent[] = [];
+    const store = createMachineStore({
+      socketFactory: (o) => {
+        opts = o;
+        return {
+          connect: () => Promise.resolve(),
+          send: (event) => {
+            sent.push(event);
+            return Promise.resolve();
+          },
+          close: () => Promise.resolve(),
+        };
+      },
+      storage: createMemoryMachineStorage(),
+      offlineAfterMs: 30,
+      ...extra,
+    });
+    cleanups.push(() => store.removeMachine(M.room));
+    await store.addMachine(M, "token");
+    let cleared = 0;
+    store.setSink({ write: () => undefined, clear: () => (cleared += 1) });
+    store.setTermDims({ cols: 40, rows: 20 });
+    const daemon = (event: WireEvent) => opts!.onEvent(event);
+    daemon(deskState(false));
+    store.setActive({ roomId: M.room, sessionId: SESSION });
+    return {
+      store,
+      daemon,
+      gap: () => opts!.onGap(),
+      phase: () => machine(store, M.room).phase,
+      cleared: () => cleared,
+      sentFor: (name: string) => sent.filter((e) => e.event === name && e.meta.session_id === SESSION),
+      reset: () => sent.splice(0),
+    };
+  }
+
+  it("re-syncs the viewed session when the daemon returns after the machine went offline", async () => {
+    const env = await scripted();
+    expect(env.phase()).toBe("online");
+    env.gap(); // the daemon vanished; the phone's relay link blipped too
+    await until(() => env.phase() === "offline", "offline");
+    env.reset();
+    const clearedBefore = env.cleared();
+
+    env.daemon(stateEvent([SESSION])); // the daemon is back and pushes its state
+    expect(env.phase()).toBe("online");
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(1);
+    expect(env.sentFor("TERMINAL_RESIZE")[0]!.payload).toEqual({ cols: 40, rows: 20 });
+    expect(env.cleared()).toBe(clearedBefore + 1);
+  });
+
+  it("does not ask for catch-up twice when the phone reconnects while offline", async () => {
+    const env = await scripted();
+    env.gap();
+    await until(() => env.phase() === "offline", "offline");
+    env.reset();
+    env.gap(); // phone reconnects; the daemon (alive) answers the state request
+    env.daemon(stateEvent([SESSION]));
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(1);
+  });
+
+  it("sizes the viewed session for the phone when the desk terminal detaches", async () => {
+    const env = await scripted();
+    env.daemon(deskState(true));
+    env.reset();
+    env.daemon(deskState(true)); // still attached: nothing to do
+    expect(env.sentFor("TERMINAL_RESIZE")).toHaveLength(0);
+    env.daemon(deskState(false));
+    expect(env.sentFor("TERMINAL_RESIZE").map((e) => e.payload)).toEqual([{ cols: 40, rows: 20 }]);
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(0);
+  });
+
+  it("marks a silent daemon offline, refuses prompts, and revives on its next frame", async () => {
+    const env = await scripted({ daemonSilentAfterMs: 80 });
+    // Heartbeats keep it online past the silence window.
+    for (let i = 0; i < 3; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      env.daemon({ event: "HEARTBEAT", meta: { session_id: "machine" }, payload: {} });
+    }
+    expect(env.phase()).toBe("online");
+
+    await until(() => env.phase() === "offline", "offline after daemon silence");
+    env.reset();
+    await env.store.sendPrompt("anyone there?");
+    expect(env.sentFor("EXECUTE_AGENT_PROMPT")).toHaveLength(0);
+
+    env.daemon({ event: "HEARTBEAT", meta: { session_id: "machine" }, payload: {} });
+    expect(env.phase()).toBe("online");
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(1);
+    await env.store.sendPrompt("back");
+    expect(env.sentFor("EXECUTE_AGENT_PROMPT")).toHaveLength(1);
+  });
+});
