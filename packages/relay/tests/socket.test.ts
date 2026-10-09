@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
+import { Redis } from "ioredis";
 import type { AddressInfo } from "node:net";
 import { generateSessionKey, encryptEnvelope } from "@cadero/protocol";
 import { createServer } from "../src/server.js";
@@ -324,6 +325,36 @@ describe("machine room ownership", () => {
     });
     expect(closedEarly).toBe(false);
     owner.close();
+    await app.close();
+  });
+});
+
+describe("machine room fail-closed", () => {
+  it("does not admit a non-owner to a machine room whose key is gone, and still admits legacy rooms", async () => {
+    const app = createServer({ redisUrl, verifyUser: async () => "mallory" });
+    await app.listen({ port: 0 });
+    const port = (app.server.address() as { port: number }).port;
+    const store = createRoomStore(redisUrl);
+    const machineId = await store.createMachineRoom("octocat");
+    const legacyId = await store.createRoom();
+    store.disconnect();
+    const admin = new Redis(redisUrl);
+    await admin.del(`cadero:machine:${machineId}`);
+    admin.disconnect();
+    const url = (id: string) => `ws://127.0.0.1:${port}/v1/stream?room_id=${id}&token=any`;
+
+    const gone = new WebSocket(url(machineId));
+    const code = await new Promise<number>((resolve) => gone.on("close", (c) => resolve(c)));
+    expect(code).toBe(4404);
+
+    const legacy = new WebSocket(url(legacyId));
+    await new Promise<void>((resolve, reject) => legacy.once("open", () => resolve()).once("error", reject));
+    const closedEarly = await new Promise<boolean>((resolve) => {
+      legacy.once("close", () => resolve(true));
+      setTimeout(() => resolve(false), 300);
+    });
+    expect(closedEarly).toBe(false);
+    legacy.close();
     await app.close();
   });
 });

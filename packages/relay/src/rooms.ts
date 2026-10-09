@@ -15,7 +15,7 @@ function machineKey(roomId: string): string {
   return `cadero:machine:${roomId}`;
 }
 
-function isMachineRoom(roomId: string): boolean {
+export function isMachineRoom(roomId: string): boolean {
   return roomId.startsWith(MACHINE_PREFIX);
 }
 

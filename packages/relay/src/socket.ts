@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import type { RawData } from "ws";
 import { EncryptedEnvelopeSchema } from "@cadero/protocol";
 import { redactForLog } from "./logging.js";
-import { createRoomStore } from "./rooms.js";
+import { createRoomStore, isMachineRoom } from "./rooms.js";
 
 export type VerifyUser = (token: string) => Promise<string>;
 
@@ -199,10 +199,16 @@ export function registerStreamRoute(
           return;
         }
         // Machine rooms are long-lived and found by id alone; only the
-        // account that created one may ever join it.
+        // account that created one may ever join it. A machine room whose
+        // key vanished between the two reads (expiry) has no owner left to
+        // match, so it fails closed rather than passing as a legacy room.
         const owner = await store.roomOwner(roomId);
-        if (owner !== null && owner !== login) {
-          socket.close(4401, "unauthorized");
+        if (isMachineRoom(roomId) ? owner !== login : owner !== null && owner !== login) {
+          // Release the member first so a refused socket never delays fanout.
+          resolveReady();
+          leaveRoom(roomId, member);
+          if (owner === null) socket.close(4404, "unknown room");
+          else socket.close(4401, "unauthorized");
           return;
         }
         await store.touchRoom(roomId);
