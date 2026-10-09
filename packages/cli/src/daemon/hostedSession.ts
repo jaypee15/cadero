@@ -1,0 +1,125 @@
+import type { AgentName } from "../intercept.js";
+import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
+import type { DaemonMessage, SessionInfo } from "./ipc.js";
+
+export interface HostedClient {
+  send(msg: DaemonMessage): void;
+}
+
+export interface HostedSessionOptions {
+  id: string;
+  agent: AgentName;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  cols: number;
+  rows: number;
+  spawn?: (opts: PtyOptions) => PtySession;
+  onExit?: (code: number) => void;
+  now?: () => number;
+}
+
+/**
+ * One agent PTY owned by the daemon. Terminals come and go (attach/detach);
+ * the agent keeps running until it exits. The PTY follows the size of the
+ * most recent desk terminal (spec: desk-first sizing).
+ */
+export class HostedSession {
+  /** Enough for a reattach to show context; full TUIs redraw anyway. */
+  static readonly SCROLLBACK_LIMIT = 65536;
+  private static readonly REDRAW_NUDGE_MS = 50;
+  readonly id: string;
+  readonly agent: AgentName;
+  readonly cwd: string;
+  readonly startedAt: number;
+  private readonly opts: HostedSessionOptions;
+  private readonly clients = new Set<HostedClient>();
+  private pty: PtySession | undefined;
+  private scrollback = "";
+  private cols: number;
+  private rows: number;
+  private exited = false;
+
+  constructor(opts: HostedSessionOptions) {
+    this.opts = opts;
+    this.id = opts.id;
+    this.agent = opts.agent;
+    this.cwd = opts.cwd;
+    this.cols = opts.cols;
+    this.rows = opts.rows;
+    this.startedAt = (opts.now ?? Date.now)();
+  }
+
+  get pid(): number {
+    return this.pty?.pid ?? -1;
+  }
+
+  /** Throws (from createPtySession) if the agent cannot start. */
+  start(): void {
+    const spawn = this.opts.spawn ?? createPtySession;
+    this.pty = spawn({
+      command: this.opts.command,
+      args: this.opts.args,
+      cwd: this.opts.cwd,
+      cols: this.cols,
+      rows: this.rows,
+      env: this.opts.env,
+      extraEnv: { CADERO_SESSION: this.id },
+    });
+    this.pty.onData((chunk) => {
+      this.scrollback = (this.scrollback + chunk).slice(-HostedSession.SCROLLBACK_LIMIT);
+      for (const client of this.clients) client.send({ t: "output", data: chunk });
+    });
+    this.pty.onExit((code) => {
+      if (this.exited) return;
+      this.exited = true;
+      for (const client of this.clients) client.send({ t: "exit", code });
+      this.clients.clear();
+      this.pty = undefined;
+      this.opts.onExit?.(code);
+    });
+  }
+
+  attach(client: HostedClient, cols: number, rows: number): void {
+    this.clients.add(client);
+    client.send({ t: "attached", id: this.id, replay: this.scrollback });
+    if (cols === this.cols && rows === this.rows) {
+      // Same size means no SIGWINCH, so a full-screen TUI would not redraw
+      // for the new terminal. Wiggle the height to force one.
+      this.pty?.resize(cols, Math.max(5, rows - 1));
+      setTimeout(() => this.pty?.resize(this.cols, this.rows), HostedSession.REDRAW_NUDGE_MS);
+      return;
+    }
+    this.resize(cols, rows);
+  }
+
+  detach(client: HostedClient): void {
+    this.clients.delete(client);
+  }
+
+  write(data: string): void {
+    this.pty?.write(data);
+  }
+
+  resize(cols: number, rows: number): void {
+    this.cols = cols;
+    this.rows = rows;
+    this.pty?.resize(cols, rows);
+  }
+
+  kill(): void {
+    this.pty?.kill();
+  }
+
+  info(): SessionInfo {
+    return {
+      id: this.id,
+      agent: this.agent,
+      cwd: this.cwd,
+      pid: this.pid,
+      startedAt: this.startedAt,
+      attachedClients: this.clients.size,
+    };
+  }
+}
