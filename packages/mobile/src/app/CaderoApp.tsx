@@ -2,18 +2,20 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { parsePairingPayload } from "@cadero/protocol";
+import { parsePairingPayload, type ParsedPairing } from "@cadero/protocol";
 import { decodeQrFromImageData } from "../pairing/scanQr";
 import { createCameraScanner, type CameraScanner } from "../pairing/camera";
 import {
   defaultSessionStore,
   type SessionStore,
 } from "../state/sessionStore";
+import { defaultMachineStore, type MachineStore } from "../state/machineStore";
 import { TerminalView, type TerminalApi } from "../components/TerminalView";
 import { InterceptOverlay } from "../components/InterceptOverlay";
 import { PromptInput } from "../components/PromptInput";
 import { GapBanner } from "../components/GapBanner";
 import { Wordmark } from "../components/Wordmark";
+import { MachinesPanel } from "../components/MachinesPanel";
 import {
   clearPairingStash,
   readOAuthTokenFromHash,
@@ -24,8 +26,19 @@ import {
   loginUrl,
 } from "./oauth";
 
-export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStore } = {}) {
+export function CaderoApp({
+  store = defaultSessionStore,
+  machineStore = defaultMachineStore,
+}: { store?: SessionStore; machineStore?: MachineStore } = {}) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const machineSnap = useSyncExternalStore(machineStore.subscribe, machineStore.getSnapshot);
+  const [machinesOpen, setMachinesOpen] = useState(false);
+  const activeMachine = machineSnap.active
+    ? machineSnap.machines.find((m) => m.roomId === machineSnap.active!.roomId) ?? null
+    : null;
+  const activeMachineSession =
+    activeMachine?.sessions.find((s) => s.id === machineSnap.active!.sessionId) ?? null;
+  const machineMode = activeMachineSession !== null;
   const active =
     snapshot.sessions.find((s) => s.roomId === snapshot.activeId) ?? null;
   const activePhase = active?.phase ?? "need-pairing";
@@ -41,29 +54,40 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
   const [signedIn, setSignedIn] = useState(false);
   const tokenRef = useRef<string | null>(null);
 
-  // Refill the shared terminal from the active room's buffer. Runs on every
-  // active-session change and again once the xterm instance is ready (the
-  // dynamic import below mounts asynchronously).
-  const refillRef = useRef<() => void>(() => {});
-  refillRef.current = () => {
+  // Exactly one store owns the shared terminal: the active machine session's
+  // store, otherwise the legacy one. On every active change (and once the
+  // xterm instance is ready — the dynamic import mounts asynchronously) the
+  // owner gets the sink and the terminal is refilled from its buffer. This
+  // also covers ENDED machine sessions, whose retained buffer the machine
+  // store deliberately does not replay on setActive.
+  const bindTerminal = useRef<() => void>(() => {});
+  bindTerminal.current = () => {
     const api = termRef.current;
-    if (!api || !active) return;
-    api.clear();
-    api.write(active.terminal);
+    if (!api) return;
+    const sink = { write: (chunk: string) => api.write(chunk), clear: () => api.clear() };
+    if (machineMode) {
+      store.setSink(null);
+      machineStore.setSink(sink);
+      api.clear();
+      api.write(activeMachineSession!.terminal);
+    } else {
+      machineStore.setSink(null);
+      store.setSink(sink);
+      if (active) {
+        api.clear();
+        api.write(active.terminal);
+      }
+    }
   };
   useEffect(() => {
-    refillRef.current();
+    bindTerminal.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot.activeId]);
+  }, [snapshot.activeId, machineSnap.active?.roomId, machineSnap.active?.sessionId]);
 
-  const handleTerminalReady = useCallback(
-    (api: TerminalApi) => {
-      termRef.current = api;
-      store.setSink({ write: (chunk) => api.write(chunk), clear: () => api.clear() });
-      refillRef.current();
-    },
-    [store],
-  );
+  const handleTerminalReady = useCallback((api: TerminalApi) => {
+    termRef.current = api;
+    bindTerminal.current();
+  }, []);
 
   // Latest phone terminal dimensions, sent to each room on join/gap and
   // whenever the viewport refits (rotation, keyboard). Trailing-debounced.
@@ -71,18 +95,21 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
   const handleTerminalResize = useCallback(
     (dims: { cols: number; rows: number }) => {
       store.setTermDims(dims);
+      machineStore.setTermDims(dims);
       if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = setTimeout(() => {
-        void store.sendResize().catch(() => {
-          /* resize frames dropped during a reconnect gap are harmless */
-        });
+        if (machineStore.getSnapshot().active) machineStore.sendResize();
+        else
+          void store.sendResize().catch(() => {
+            /* resize frames dropped during a reconnect gap are harmless */
+          });
       }, 300);
     },
-    [store],
+    [store, machineStore],
   );
 
   const startSession = useCallback(
-    async (parsed: { relay: string; room: string; key: string }) => {
+    async (parsed: ParsedPairing) => {
       if (startingRef.current) return;
       startingRef.current = true;
       try {
@@ -100,6 +127,13 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
           );
           return;
         }
+        if (parsed.kind === "machine") {
+          await machineStore.addMachine(parsed, token);
+          setError(null);
+          setPairingOpen(false);
+          setMachinesOpen(true);
+          return;
+        }
         await store.addSession(parsed, token);
         setError(null);
         setPairingOpen(false);
@@ -109,7 +143,7 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
         startingRef.current = false;
       }
     },
-    [store],
+    [store, machineStore],
   );
 
   const scanViaCamera = useCallback(async () => {
@@ -158,9 +192,10 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
 
   const sendPrompt = useCallback(
     async (prompt: string) => {
-      await store.sendPrompt(prompt);
+      if (machineMode) await machineStore.sendPrompt(prompt);
+      else await store.sendPrompt(prompt);
     },
-    [store],
+    [store, machineStore, machineMode],
   );
 
   useEffect(() => {
@@ -176,8 +211,12 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
     }
     // Deep-link pairing: a #pair= payload stashed on load auto-imports as
     // soon as a token is available (natively scanned QR → sign-in → live).
+    // Paired machines persist in IndexedDB; without a token they show as
+    // signed out instead of connecting.
+    void machineStore.restore(tokenRef.current);
     const stashed = readPairingStash();
     if (stashed && tokenRef.current) {
+      // Cleared before pairing: a machine payload carries its long-lived key.
       clearPairingStash();
       try {
         void startSession(parsePairingPayload(stashed));
@@ -187,7 +226,7 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
       return;
     }
     void store.restore();
-  }, [store, startSession]);
+  }, [store, machineStore, startSession]);
 
   useEffect(() => {
     return () => {
@@ -199,8 +238,21 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
   // must be known before any socket joins, so the resize is the first frame
   // the CLI sees and the agent never draws at the wrong width. While pairing
   // or closed it is invisible but still sized to the real viewport.
-  const live = activePhase === "live" || activePhase === "connecting";
-  const showPairing = snapshot.sessions.length === 0 || pairingOpen;
+  const machinePhase = machineMode
+    ? activeMachineSession!.ended
+      ? "closed"
+      : activeMachine!.phase === "online"
+        ? "live"
+        : "connecting"
+    : null;
+  const viewPhase = machinePhase ?? activePhase;
+  // An ended machine session keeps the terminal layer visible so its closed
+  // overlay ("Back to machines") can actually be seen and tapped.
+  const live = viewPhase === "live" || viewPhase === "connecting" || machinePhase === "closed";
+  const showPairing = (snapshot.sessions.length === 0 && machineSnap.machines.length === 0) || pairingOpen;
+  const showMachines =
+    !showPairing &&
+    (machinesOpen || (snapshot.sessions.length === 0 && machineSnap.machines.length > 0 && !machineMode));
   const debug = new URLSearchParams(window.location.search).has("debug");
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -209,7 +261,7 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
     <main className="fixed inset-0 z-30 flex min-h-dvh flex-col items-center justify-center gap-5 bg-surface-0 px-6 py-10">
       <div className="flex w-full max-w-sm items-center justify-between">
         <Wordmark />
-        {snapshot.sessions.length > 0 && (
+        {(snapshot.sessions.length > 0 || machineSnap.machines.length > 0) && (
           <button
             type="button"
             onClick={() => setPairingOpen(false)}
@@ -247,7 +299,9 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
             <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-surface-3 font-mono text-xs text-ink-muted">
               2
             </span>
-            <span className="pt-1 text-sm text-ink-muted">Scan the QR from the terminal</span>
+            <span className="pt-1 text-sm text-ink-muted">
+              Scan the QR from <code>cadero pair</code> (or <code>cadero start</code>)
+            </span>
           </li>
         </ol>
         {error && <p className="mt-3 text-sm text-rose-400">{error}</p>}
@@ -306,22 +360,38 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
             : "fixed inset-0 opacity-0 pointer-events-none"
         }
       >
-        {snapshot.sessions.length > 0 && (
+        {(snapshot.sessions.length > 0 || machineSnap.machines.length > 0) && (
           <div
             role="tablist"
             className="flex items-center gap-1 overflow-x-auto border-b border-line bg-surface-1 px-2 py-1.5"
           >
+            <button
+              type="button"
+              aria-label="Machines"
+              onClick={() => setMachinesOpen(true)}
+              className="mr-1 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold text-ink-muted ring-1 ring-line"
+            >
+              Machines
+            </button>
+            {machineMode && (
+              <span className="whitespace-nowrap rounded-lg bg-surface-3 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line">
+                {activeMachineSession!.title} · {activeMachine!.label}
+              </span>
+            )}
             {snapshot.sessions.map((s) => (
               <div key={s.roomId} className="flex items-center">
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={s.roomId === snapshot.activeId}
+                  aria-selected={!machineMode && s.roomId === snapshot.activeId}
                   data-testid={`tab-${s.roomId}`}
-                  onClick={() => store.setActive(s.roomId)}
+                  onClick={() => {
+                    machineStore.setActive(null);
+                    store.setActive(s.roomId);
+                  }}
                   className={
                     "flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition " +
-                    (s.roomId === snapshot.activeId
+                    (!machineMode && s.roomId === snapshot.activeId
                       ? "bg-surface-3 text-ink ring-1 ring-line"
                       : "text-ink-faint")
                   }
@@ -358,25 +428,40 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
             </button>
           </div>
         )}
-        <GapBanner visible={active?.gapped ?? false} />
+        <GapBanner visible={!machineMode && (active?.gapped ?? false)} />
         <div className="relative min-h-0 flex-1">
           <TerminalView onReady={handleTerminalReady} onResize={handleTerminalResize} />
-          {activePhase === "closed" && (
+          {viewPhase === "closed" && (
             <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-0 p-6 text-center">
               <p className="text-lg font-semibold text-ink">Session closed</p>
               <p className="max-w-sm text-sm text-ink-muted">
-                {active?.closedReason ?? "The session ended."}
+                {machineMode
+                  ? (activeMachineSession!.endedReason ?? "The session ended.")
+                  : (active?.closedReason ?? "The session ended.")}
               </p>
-              <button
-                type="button"
-                onClick={() => setPairingOpen(true)}
-                className="rounded-xl bg-surface-3 px-5 py-2.5 text-sm font-semibold text-ink ring-1 ring-line"
-              >
-                Pair another session
-              </button>
+              {machineMode ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    machineStore.setActive(null);
+                    setMachinesOpen(true);
+                  }}
+                  className="rounded-xl bg-surface-3 px-5 py-2.5 text-sm font-semibold text-ink ring-1 ring-line"
+                >
+                  Back to machines
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setPairingOpen(true)}
+                  className="rounded-xl bg-surface-3 px-5 py-2.5 text-sm font-semibold text-ink ring-1 ring-line"
+                >
+                  Pair another session
+                </button>
+              )}
             </div>
           )}
-          {active?.intercept && (
+          {!machineMode && active?.intercept && (
             <InterceptOverlay
               intercept={active.intercept}
               busy={resolving}
@@ -385,7 +470,7 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
           )}
         </div>
         <PromptInput
-          disabled={active?.intercept !== null || activePhase !== "live"}
+          disabled={machineMode ? viewPhase !== "live" : active?.intercept !== null || activePhase !== "live"}
           onSend={(p) => void sendPrompt(p)}
         />
         {debug && (
@@ -399,6 +484,20 @@ export function CaderoApp({ store = defaultSessionStore }: { store?: SessionStor
           </div>
         )}
       </div>
+      {showMachines && (
+        <MachinesPanel
+          machines={machineSnap.machines}
+          active={machineSnap.active}
+          onOpen={(target) => {
+            machineStore.setActive(target);
+            setMachinesOpen(false);
+          }}
+          onRemove={(roomId) => void machineStore.removeMachine(roomId)}
+          onPair={() => setPairingOpen(true)}
+          onClose={snapshot.sessions.length > 0 || machineMode ? () => setMachinesOpen(false) : undefined}
+          signInUrl={`${window.location.origin}/v1/oauth/login`}
+        />
+      )}
       {showPairing && pairingPanel}
     </>
   );
