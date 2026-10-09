@@ -135,6 +135,9 @@ export function spawnDetachedDaemon(paths: DaemonPaths, entryScript: string, env
       stdio: ["ignore", logFd, logFd],
       env: { ...env, CADERO_DIR: paths.dir },
     });
+    // Async spawn failures (EAGAIN, EMFILE, vanished execPath) arrive as 'error' events; without a
+    // listener they crash the launcher. Swallow: ensureDaemon just times out and the caller fails open.
+    child.on("error", () => undefined);
     child.unref();
   } finally {
     closeSync(logFd);

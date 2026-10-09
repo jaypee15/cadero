@@ -1,8 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { DaemonConnection, ensureDaemon } from "../src/daemon/client.js";
+import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Delegates to the real spawn unless a test installs a fake child.
+const fakeSpawn = vi.hoisted(() => ({ child: null as unknown }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: (...args: Parameters<typeof actual.spawn>) => fakeSpawn.child ?? actual.spawn(...args) };
+});
+
+import { DaemonConnection, ensureDaemon, spawnDetachedDaemon } from "../src/daemon/client.js";
 import { daemonPaths, type DaemonPaths } from "../src/daemon/paths.js";
 import { DaemonServer } from "../src/daemon/server.js";
 
@@ -104,5 +113,18 @@ describe("ensureDaemon", () => {
     const paths = tempPaths();
     const conn = await ensureDaemon({ paths, spawnDaemon: () => undefined, timeoutMs: 400 });
     expect(conn).toBeNull();
+  });
+});
+
+describe("spawnDetachedDaemon", () => {
+  it("swallows asynchronous spawn errors instead of crashing the launcher", () => {
+    const child = Object.assign(new EventEmitter(), { unref: () => undefined });
+    fakeSpawn.child = child;
+    cleanups.push(() => {
+      fakeSpawn.child = null;
+    });
+    spawnDetachedDaemon(tempPaths(), "/nonexistent/entry.js", {});
+    // An EventEmitter throws on 'error' with no listener, as an unhandled child error would.
+    expect(() => child.emit("error", new Error("spawn EAGAIN"))).not.toThrow();
   });
 });
