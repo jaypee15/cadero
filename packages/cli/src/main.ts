@@ -14,6 +14,7 @@ import { DaemonConnection, ensureDaemon, spawnDetachedDaemon } from "./daemon/cl
 import { daemonPaths } from "./daemon/paths.js";
 import { DaemonAlreadyRunningError, DaemonServer } from "./daemon/server.js";
 import { formatSessions, runAttach, runLauncher, type TerminalIO } from "./launcher.js";
+import { MIRROR_HOUSEKEEPING, stripAll } from "./terminalSequences.js";
 import { CADERO_VERSION } from "./version.js";
 
 export interface RunOptions {
@@ -143,6 +144,10 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       }
       throw error;
     }
+    // A stray throw (e.g. from a node-pty callback) must never take the daemon, and every agent it hosts, down.
+    process.on("uncaughtException", (error) => {
+      out(`[${new Date().toISOString()}] uncaught exception (continuing): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+    });
     out(`cadero daemon ${CADERO_VERSION} listening on ${paths.socket}`);
     const shutdown = () => void server.close().then(() => process.exit(0));
     process.on("SIGTERM", shutdown);
@@ -253,23 +258,7 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     // (XTVERSION, DA1, Kitty keyboard, focus-report enables) are housekeeping
     // with no responder attached — the operator's terminal would answer them
     // and the answers echo back as visible garbage.
-    const MIRROR_HOUSEKEEPING: RegExp[] = [
-      /\x1b\[\?u/g,
-      /\x1b\[>0q/g,
-      /\x1b\[>q/g,
-      /\x1b\[6n/g,
-      /\x1b\[c/g,
-      /\x1b\[>c/g,
-      /\x1b\[\?1004h/g,
-      /\x1b\[\?100[0-6]h/g,
-      /\x1b\[\?2004h/g,
-      /\x1b\[\?[0-9;]*\$p/g,
-    ];
-    const stripHousekeeping = (chunk: string): string => {
-      let out = chunk;
-      for (const pattern of MIRROR_HOUSEKEEPING) out = out.replace(pattern, "");
-      return out;
-    };
+    const stripHousekeeping = (chunk: string): string => stripAll(chunk, MIRROR_HOUSEKEEPING);
     const startMirroring = (reason: string) => {
       if (mirroring) return;
       mirroring = true;

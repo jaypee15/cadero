@@ -1,5 +1,6 @@
 import type { AgentName } from "../intercept.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
+import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
 
 export interface HostedClient {
@@ -37,6 +38,8 @@ export class HostedSession {
   private readonly clients = new Set<HostedClient>();
   private pty: PtySession | undefined;
   private scrollback = "";
+  private readonly modes = new TerminalModeTracker();
+  private nudgeTimer: NodeJS.Timeout | undefined;
   private cols: number;
   private rows: number;
   private exited = false;
@@ -68,12 +71,14 @@ export class HostedSession {
       extraEnv: { CADERO_SESSION: this.id },
     });
     this.pty.onData((chunk) => {
-      this.scrollback = (this.scrollback + chunk).slice(-HostedSession.SCROLLBACK_LIMIT);
+      this.scrollback = safeTruncate(this.scrollback + chunk, HostedSession.SCROLLBACK_LIMIT);
+      this.modes.push(chunk);
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
       this.exited = true;
+      this.clearNudge();
       for (const client of [...this.clients]) this.deliver(client, { t: "exit", code });
       this.clients.clear();
       this.pty = undefined;
@@ -82,16 +87,45 @@ export class HostedSession {
   }
 
   attach(client: HostedClient, cols: number, rows: number): void {
-    if (!this.deliver(client, { t: "attached", id: this.id, replay: this.scrollback })) return;
+    if (!this.deliver(client, { t: "attached", id: this.id, replay: this.replay() })) return;
     this.clients.add(client);
     if (cols === this.cols && rows === this.rows) {
       // Same size means no SIGWINCH, so a full-screen TUI would not redraw
       // for the new terminal. Wiggle the height to force one.
-      this.pty?.resize(cols, Math.max(5, rows - 1));
-      setTimeout(() => this.pty?.resize(this.cols, this.rows), HostedSession.REDRAW_NUDGE_MS);
+      this.safeResize(cols, Math.max(5, rows - 1));
+      this.clearNudge();
+      this.nudgeTimer = setTimeout(() => {
+        this.nudgeTimer = undefined;
+        this.safeResize(this.cols, this.rows);
+      }, HostedSession.REDRAW_NUDGE_MS);
+      this.nudgeTimer.unref();
       return;
     }
     this.resize(cols, rows);
+  }
+
+  /**
+   * What a newly attached terminal is shown: the modes the agent set (which
+   * may have scrolled out of the kept output) followed by the kept output
+   * minus the terminal queries, which the new terminal would answer into the
+   * agent's stdin.
+   */
+  private replay(): string {
+    return this.modes.restoreSequence() + this.modes.sanitizeReplay(this.scrollback);
+  }
+
+  private clearNudge(): void {
+    if (this.nudgeTimer) clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = undefined;
+  }
+
+  /** The pty can be closing (EBADF) while an exit is pending; an uncaught throw here would kill the daemon. */
+  private safeResize(cols: number, rows: number): void {
+    try {
+      this.pty?.resize(cols, rows);
+    } catch {
+      // agent is exiting
+    }
   }
 
   /**
@@ -119,10 +153,11 @@ export class HostedSession {
   resize(cols: number, rows: number): void {
     this.cols = cols;
     this.rows = rows;
-    this.pty?.resize(cols, rows);
+    this.safeResize(cols, rows);
   }
 
   kill(): void {
+    this.clearNudge();
     this.pty?.kill();
   }
 

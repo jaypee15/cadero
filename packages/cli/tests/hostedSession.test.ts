@@ -1,6 +1,51 @@
 import { describe, expect, it } from "vitest";
 import type { DaemonMessage } from "../src/daemon/ipc.js";
 import { HostedSession, type HostedClient } from "../src/daemon/hostedSession.js";
+import type { PtySession } from "../src/pty.js";
+
+class FakePty implements PtySession {
+  pid = 4242;
+  dataCb: (c: string) => void = () => undefined;
+  exitCb: (c: number) => void = () => undefined;
+  resizes: Array<[number, number]> = [];
+  throwOnResize = false;
+  onData(cb: (c: string) => void): void {
+    this.dataCb = cb;
+  }
+  onExit(cb: (c: number) => void): void {
+    this.exitCb = cb;
+  }
+  write(): void {}
+  resize(cols: number, rows: number): void {
+    if (this.throwOnResize) throw new Error("ioctl(2) failed, EBADF");
+    this.resizes.push([cols, rows]);
+  }
+  kill(): void {}
+}
+
+function fakeSession(): { session: HostedSession; pty: FakePty } {
+  const pty = new FakePty();
+  const session = new HostedSession({
+    id: "s_fake",
+    agent: "claude",
+    command: "claude",
+    args: [],
+    cwd: "/",
+    env: {},
+    cols: 80,
+    rows: 24,
+    spawn: () => pty,
+  });
+  session.start();
+  return { session, pty };
+}
+
+function replayOf(session: HostedSession): string {
+  const c = new RecordingClient();
+  session.attach(c, 80, 24);
+  const m = c.messages[0];
+  return m && m.t === "attached" ? m.replay : "";
+}
 
 class RecordingClient implements HostedClient {
   messages: DaemonMessage[] = [];
@@ -97,6 +142,67 @@ describe("HostedSession", () => {
     session.attach(second, 80, 24); // same size → nudge
     await second.until((c) => c.output().includes("winch"));
     session.kill();
+  });
+
+  it("attach/resize/nudge never throw when the pty resize throws (EBADF near exit)", async () => {
+    const { session, pty } = fakeSession();
+    pty.throwOnResize = true;
+    expect(() => session.attach(new RecordingClient(), 80, 24)).not.toThrow(); // same size: nudge path
+    expect(() => session.attach(new RecordingClient(), 100, 30)).not.toThrow();
+    expect(() => session.resize(90, 30)).not.toThrow();
+    await new Promise((r) => setTimeout(r, 120)); // the nudge timer must not throw either
+    expect(session.info().attachedClients).toBe(2);
+  });
+
+  it("clears the redraw nudge timer when the agent exits", async () => {
+    const { session, pty } = fakeSession();
+    session.attach(new RecordingClient(), 80, 24);
+    pty.exitCb(0);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(pty.resizes).toEqual([[80, 23]]); // the restoring resize never ran
+  });
+
+  it("strips terminal queries from the replay but not from live output", () => {
+    const { session, pty } = fakeSession();
+    const live = new RecordingClient();
+    session.attach(live, 80, 24);
+    const noisy = "a\x1b[cb\x1b[>cc\x1b[>qd\x1b[>0qe\x1b[6nf\x1b[?ug\x1b[?2026$ph";
+    pty.dataCb(noisy);
+    expect(live.messages.at(-1)).toEqual({ t: "output", data: noisy });
+    expect(replayOf(session)).toBe("abcdefgh");
+  });
+
+  it("re-establishes modes set long before the scrollback window, but not reset ones", () => {
+    const { session, pty } = fakeSession();
+    pty.dataCb("\x1b[?2004h\x1b[?1004h\x1b[?1049h\x1b[?1000h\x1b[?1000l\x1b[?25l\x1b[>5u");
+    pty.dataCb("x".repeat(HostedSession.SCROLLBACK_LIMIT + 100));
+    const replay = replayOf(session);
+    expect(replay).toContain("\x1b[?2004h");
+    expect(replay).toContain("\x1b[?1004h");
+    expect(replay).toContain("\x1b[?1049h");
+    expect(replay).toContain("\x1b[?25l");
+    expect(replay).toContain("\x1b[>5u");
+    expect(replay).not.toContain("\x1b[?1000h");
+  });
+
+  it("tracks mode changes split across chunks and honours later resets and kitty pops", () => {
+    const { session, pty } = fakeSession();
+    pty.dataCb("\x1b[?20");
+    pty.dataCb("04h\x1b[>1u\x1b[>5u\x1b[<u");
+    let replay = replayOf(session);
+    expect(replay).toContain("\x1b[?2004h");
+    expect(replay).toContain("\x1b[>1u");
+    expect(replay).not.toContain("\x1b[>5u");
+    pty.dataCb("\x1b[?2004l");
+    replay = replayOf(session);
+    expect(replay).not.toContain("\x1b[?2004h");
+  });
+
+  it("does not replay from the middle of an escape sequence after truncation", () => {
+    const { session, pty } = fakeSession();
+    // The tail of this CSI ("1;31m") would land at the start of the kept window.
+    pty.dataCb("\x1b[1;31m" + "y".repeat(HostedSession.SCROLLBACK_LIMIT - 5));
+    expect(replayOf(session).startsWith("y")).toBe(true);
   });
 
   it("drops a client whose send throws without affecting the others or the exit path", async () => {
