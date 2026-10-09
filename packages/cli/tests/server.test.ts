@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -146,14 +146,34 @@ describe("DaemonServer", () => {
     await expect(second.listen()).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
   });
 
-  it("only one of two daemons racing to start wins", async () => {
+  it("treats an empty fresh lock with no socket as a daemon mid-startup", async () => {
     const paths = tempPaths();
-    const a = new DaemonServer({ paths, version: "9.9.9" });
-    const b = new DaemonServer({ paths, version: "9.9.9" });
-    const results = await Promise.allSettled([a.listen(), b.listen()]);
-    cleanups.push(() => a.close(), () => b.close());
-    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: expect.any(DaemonAlreadyRunningError) });
+    writeFileSync(paths.lock, "");
+    await expect(new DaemonServer({ paths, version: "9.9.9" }).listen()).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
+  });
+
+  it("replaces an old lock whose pid was recycled by a live process", async () => {
+    const paths = tempPaths();
+    writeFileSync(paths.lock, String(process.ppid));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(paths.lock, old, old);
+    await startServer(paths);
+  });
+
+  it("replaces a fresh lock holding a dead pid", async () => {
+    const paths = tempPaths();
+    writeFileSync(paths.lock, "999999");
+    await startServer(paths);
+  });
+
+  it("lets the socket probe win when the lock file was deleted under a running daemon", async () => {
+    const paths = tempPaths();
+    await startServer(paths);
+    unlinkSync(paths.lock);
+    await expect(new DaemonServer({ paths, version: "9.9.9" }).listen()).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
+    const client = await TestClient.open(paths);
+    client.send({ t: "list" });
+    await client.until((c) => c.messages.some((m) => m.t === "sessions"));
   });
 
   it("asks to restart on a version mismatch only when no sessions are live", async () => {

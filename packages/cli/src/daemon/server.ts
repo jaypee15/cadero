@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { chmodSync, linkSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { HostedSession, type HostedClient, type HostedSessionOptions } from "./hostedSession.js";
 import {
   DAEMON_PROTOCOL,
@@ -47,6 +47,24 @@ function unlinkQuiet(path: string): void {
   }
 }
 
+/** A lock younger than this with a live pid is a daemon still starting up. */
+const LOCK_STARTUP_GRACE_MS = 5000;
+
+/** The socket is the authority on liveness: only a running daemon accepts. */
+function probeSocket(path: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = connect(path);
+    const done = (live: boolean) => {
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(live);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+}
+
 export class DaemonServer {
   private readonly opts: DaemonServerOptions;
   private readonly sessions = new Map<string, HostedSession>();
@@ -65,19 +83,31 @@ export class DaemonServer {
   async listen(): Promise<void> {
     const { paths } = this.opts;
     ensurePrivateDir(paths.dir);
-    this.acquireLock();
-    // We hold the lock, so any socket file left behind belongs to a dead daemon.
-    unlinkQuiet(paths.socket);
-    const server = createServer((socket) => this.handleConnection(socket));
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(paths.socket, () => {
-        server.off("error", reject);
-        resolve();
+    await this.acquireLock();
+    let server: Server | undefined;
+    try {
+      // Residual window: a racer probing between this unlink and our bind sees
+      // no socket; the lock (held by us) is what covers that case.
+      if (await probeSocket(paths.socket, 300)) throw new DaemonAlreadyRunningError();
+      unlinkQuiet(paths.socket);
+      const created = createServer((socket) => this.handleConnection(socket));
+      server = created;
+      await new Promise<void>((resolve, reject) => {
+        created.once("error", reject);
+        created.listen(paths.socket, () => {
+          created.off("error", reject);
+          resolve();
+        });
       });
-    });
-    chmodSync(paths.socket, 0o600);
-    this.server = server;
+      chmodSync(paths.socket, 0o600);
+      created.on("error", (err) => this.opts.log?.(`server error: ${err.message}`));
+      this.server = created;
+    } catch (err) {
+      if (server?.listening) await new Promise<void>((r) => server!.close(() => r()));
+      this.releaseLock();
+      if ((err as NodeJS.ErrnoException).code === "EADDRINUSE") throw new DaemonAlreadyRunningError();
+      throw err;
+    }
   }
 
   async close(): Promise<void> {
@@ -89,36 +119,53 @@ export class DaemonServer {
       this.server = undefined;
       unlinkQuiet(this.opts.paths.socket);
     }
-    if (this.ownsLock) {
-      unlinkQuiet(this.opts.paths.lock);
-      this.ownsLock = false;
+    this.releaseLock();
+  }
+
+  /** Only removes the lock if it still holds our pid. */
+  private releaseLock(): void {
+    if (!this.ownsLock) return;
+    this.ownsLock = false;
+    try {
+      if (Number(readFileSync(this.opts.paths.lock, "utf8").trim()) === process.pid) unlinkQuiet(this.opts.paths.lock);
+    } catch {
+      // already gone
     }
   }
 
   /**
-   * O_EXCL lock file holding our pid: of two daemons racing to start, only
-   * one can create it. A lock whose pid is dead is stale and is replaced once.
+   * The pid is written to a temp file and hard-linked into place, so the lock
+   * never exists empty. On conflict the socket decides: a live daemon wins; a
+   * dead one leaves a stale lock (dead pid, or old enough that the pid was
+   * probably recycled) which is replaced once.
    */
-  private acquireLock(): void {
-    const { lock } = this.opts.paths;
+  private async acquireLock(): Promise<void> {
+    const { lock, socket } = this.opts.paths;
+    const tmp = `${lock}.${process.pid}.tmp`;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const fd = openSync(lock, "wx", 0o600);
-        writeSync(fd, String(process.pid));
-        closeSync(fd);
+        writeFileSync(tmp, String(process.pid), { mode: 0o600 });
+        linkSync(tmp, lock);
         this.ownsLock = true;
         return;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        let pid = NaN;
-        try {
-          pid = Number(readFileSync(lock, "utf8").trim());
-        } catch {
-          // unreadable lock: treat as stale
-        }
-        if (isProcessAlive(pid)) throw new DaemonAlreadyRunningError();
-        unlinkQuiet(lock);
+      } finally {
+        unlinkQuiet(tmp);
       }
+      if (await probeSocket(socket, 300)) throw new DaemonAlreadyRunningError();
+      let pid = NaN;
+      let ageMs = 0;
+      try {
+        pid = Number(readFileSync(lock, "utf8").trim());
+        ageMs = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        // vanished or unreadable: retry / treat as stale
+      }
+      // An unreadable/empty lock is only stale once old (it is never written empty by us).
+      const holderMaybeAlive = Number.isInteger(pid) && pid > 0 ? isProcessAlive(pid) : true;
+      if (holderMaybeAlive && ageMs < LOCK_STARTUP_GRACE_MS) throw new DaemonAlreadyRunningError();
+      unlinkQuiet(lock);
     }
     throw new DaemonAlreadyRunningError();
   }
@@ -180,7 +227,8 @@ export class DaemonServer {
         return;
       }
       case "create": {
-        const id = this.opts.newId?.() ?? `s_${randomBytes(3).toString("hex")}`;
+        let id = this.opts.newId?.() ?? `s_${randomBytes(3).toString("hex")}`;
+        while (this.sessions.has(id)) id = `s_${randomBytes(3).toString("hex")}`;
         const session = new HostedSession({
           id,
           agent: msg.agent,
