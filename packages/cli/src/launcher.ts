@@ -38,7 +38,7 @@ export interface LauncherOptions {
 export const ATTACH_TIMEOUT_MS = 5000;
 
 /** Leaves the alt screen and turns off the modes a dead agent may have left on. */
-const TERMINAL_RESET = "\x1b[?1049l\x1b[?25h\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u";
+const TERMINAL_RESET = "\x1b[?1049l\x1b[?25h\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u";
 
 /** Runs the agent exactly as if Cadero were not installed. */
 export const defaultExecDirect: ExecDirect = (command, args, cwd, env) => {

@@ -222,7 +222,8 @@ export class DaemonServer {
         client.send({ t: "hello", version: this.opts.version, protocol: DAEMON_PROTOCOL, pid: process.pid });
         if (msg.version !== this.opts.version && this.sessions.size === 0) {
           this.opts.log?.(`launcher ${msg.version} != daemon ${this.opts.version}; restarting`);
-          this.opts.onVersionMismatch?.();
+          // Defer so the hello reply flushes before close destroys sockets.
+          setImmediate(() => this.opts.onVersionMismatch?.());
         }
         return;
       }

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { connect, type Socket } from "node:net";
+import { homedir } from "node:os";
 import { encodeMessage, LineDecoder, parseDaemonMessage, type ClientMessage, type DaemonMessage } from "./ipc.js";
 import { ensurePrivateDir, type DaemonPaths } from "./paths.js";
 
@@ -132,6 +133,8 @@ export function spawnDetachedDaemon(paths: DaemonPaths, entryScript: string, env
   try {
     const child = spawn(process.execPath, [entryScript, "daemon"], {
       detached: true,
+      // Never pin the launching terminal's directory (unmounts, deletions).
+      cwd: homedir(),
       stdio: ["ignore", logFd, logFd],
       env: { ...env, CADERO_DIR: paths.dir },
     });

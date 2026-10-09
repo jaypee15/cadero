@@ -195,4 +195,39 @@ describe("DaemonServer", () => {
     await lone.until((c) => c.messages.length > 0);
     expect(mismatches).toBe(1);
   });
+
+  it("runs onVersionMismatch only after the hello reply was written", async () => {
+    const paths = tempPaths();
+    let fired = false;
+    await startServer(paths, { onVersionMismatch: () => (fired = true) });
+    const client = await TestClient.open(paths);
+    client.send({ t: "hello", version: "10.0.0", protocol: 1 });
+    expect(fired).toBe(false);
+    await client.until((c) => c.messages.length > 0);
+    await client.until(() => fired);
+  });
+
+  it("survives a pty whose resize throws (agent exiting)", async () => {
+    const paths = tempPaths();
+    const fake = {
+      pid: 1,
+      onData() {},
+      onExit() {},
+      write() {},
+      resize() {
+        throw new Error("ioctl(2) failed, EBADF");
+      },
+      kill() {},
+    };
+    await startServer(paths, { spawn: () => fake });
+    const a = await TestClient.open(paths);
+    a.send(bashCreate("ignored"));
+    await a.until((c) => c.messages.some((m) => m.t === "attached"));
+    a.send({ t: "resize", cols: 100, rows: 30 });
+    const b = await TestClient.open(paths);
+    b.send({ t: "attach", id: "s_1", cols: 80, rows: 24 });
+    await b.until((c) => c.messages.some((m) => m.t === "attached"));
+    b.send({ t: "list" });
+    await b.until((c) => c.messages.some((m) => m.t === "sessions"));
+  });
 });
