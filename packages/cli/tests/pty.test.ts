@@ -66,4 +66,42 @@ describe("createPtySession", () => {
     expect(buffer).toContain("v=from-launcher x=s_abc123");
     session.kill();
   });
+  it("daemon path: child sees the launcher's TERM and no injected FORCE_COLOR/CADERO_ACTIVE", async () => {
+    const session = createPtySession({
+      command: "/bin/bash",
+      args: ["-c", 'printf "T=%s F=[%s] A=[%s] END" "$TERM" "$FORCE_COLOR" "$CADERO_ACTIVE"'],
+      cwd: process.cwd(),
+      env: { TERM: "xterm-kitty", PATH: "/usr/bin:/bin" },
+    });
+    const buffer = await untilContains(session, "END");
+    expect(buffer).toContain("T=xterm-kitty F=[] A=[] END");
+    session.kill();
+  });
+
+  it("legacy path (no env) keeps FORCE_COLOR and CADERO_ACTIVE", async () => {
+    const session = createPtySession({
+      command: "/bin/bash",
+      args: ["-c", 'printf "F=[%s] A=[%s] END" "$FORCE_COLOR" "$CADERO_ACTIVE"'],
+      cwd: process.cwd(),
+    });
+    const buffer = await untilContains(session, "END");
+    expect(buffer).toContain("F=[3] A=[true] END");
+    session.kill();
+  });
+
+  it("reports 128+signal when the child dies from a signal", async () => {
+    const session = createPtySession({
+      command: "/bin/bash",
+      args: ["-c", "kill -TERM $$"],
+      cwd: process.cwd(),
+    });
+    const code = await new Promise<number>((resolve) => session.onExit(resolve));
+    expect(code).toBe(143);
+  });
+
+  it("resize after the child exited does not throw", async () => {
+    const session = createPtySession({ command: "/bin/bash", args: ["-c", "exit 0"], cwd: process.cwd() });
+    await new Promise<number>((resolve) => session.onExit(resolve));
+    expect(() => session.resize(100, 30)).not.toThrow();
+  });
 });

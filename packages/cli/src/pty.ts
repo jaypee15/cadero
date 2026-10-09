@@ -1,7 +1,6 @@
 import { accessSync, constants } from "node:fs";
 import { join } from "node:path";
 import * as pty from "node-pty";
-import { resolveRealBinary } from "./resolveBinary.js";
 
 export interface PtySession {
   /** OS pid of the agent process (take over and status need it). */
@@ -61,14 +60,17 @@ export function createPtySession(opts: PtyOptions): PtySession {
   let proc: pty.IPty;
   try {
     proc = pty.spawn(opts.command, opts.args ?? [], {
-      name: "xterm-256color",
+      // A direct run hands the agent the user's own TERM; node-pty would
+      // otherwise overwrite it with this name.
+      name: opts.env ? (opts.env.TERM ?? "xterm-256color") : "xterm-256color",
       cols: opts.cols ?? 80,
       rows: opts.rows ?? 24,
       cwd: opts.cwd,
+      // Daemon path (env given): the agent must see exactly the launcher's
+      // environment plus extraEnv. Legacy `cadero start` keeps its injections.
       env: {
         ...baseEnv,
-        FORCE_COLOR: "3",
-        CADERO_ACTIVE: "true",
+        ...(opts.env ? {} : { FORCE_COLOR: "3", CADERO_ACTIVE: "true" }),
         ...(opts.extraEnv ?? {}),
       } as { [key: string]: string },
     });
@@ -83,8 +85,11 @@ export function createPtySession(opts: PtyOptions): PtySession {
   proc.onData((chunk) => {
     for (const cb of dataCbs) cb(chunk);
   });
-  proc.onExit(({ exitCode }) => {
-    for (const cb of exitCbs) cb(exitCode);
+  proc.onExit(({ exitCode, signal }) => {
+    // node-pty reports {exitCode: 0, signal: N} for signal deaths; use the
+    // shell convention so a killed agent is not mistaken for a clean exit.
+    const code = signal ? 128 + signal : exitCode;
+    for (const cb of exitCbs) cb(code);
   });
 
   return {
@@ -99,7 +104,14 @@ export function createPtySession(opts: PtyOptions): PtySession {
       proc.write(input);
     },
     resize(cols, rows) {
-      proc.resize(cols, rows);
+      // node-pty closes the master fd on EIO before it emits exit; resizing in
+      // that window throws EBADF synchronously. The agent is already gone, so
+      // ignoring is correct (and an uncaught throw would kill the daemon).
+      try {
+        proc.resize(cols, rows);
+      } catch {
+        // pty already closed
+      }
     },
     kill() {
       proc.kill();
