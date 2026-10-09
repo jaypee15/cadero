@@ -1,8 +1,12 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/main.js";
+import { DaemonConnection } from "../src/daemon/client.js";
+import { DAEMON_PROTOCOL } from "../src/daemon/ipc.js";
+import { CADERO_VERSION } from "../src/version.js";
 
 let dir: string | undefined;
 afterEach(() => {
@@ -250,5 +254,120 @@ describe("runCli", () => {
     const rotated = await run(["pair", "--rotate"]);
     expect(rotated.text).toContain("mach_0000000000000002");
     expect(rotated.text).toContain("Phones paired before must scan this new code");
+  });
+
+  describe("pair tells the daemon", () => {
+    const PAIR_BUSY = "Phone access will start after the Cadero daemon restarts (it is running an older version with live sessions).";
+    const PAIR_UNREACHABLE = "Could not reach the Cadero daemon — phone access starts the next time you run `cadero claude`.";
+    let servers: Server[] = [];
+    afterEach(async () => {
+      await Promise.all(servers.map((srv) => new Promise((resolve) => srv.close(resolve))));
+      servers = [];
+    });
+
+    type Behaviour = {
+      version: string;
+      /** Hang up right after the hello reply (an idle daemon restarting to upgrade). */
+      restartOnHello?: boolean;
+      machineChanged?: "ok" | "error";
+    };
+
+    // A tiny stand-in daemon speaking the newline-JSON ipc protocol.
+    async function fakeDaemon(path: string, behaviour: Behaviour, seen: string[]): Promise<void> {
+      const srv = createNetServer((sock: Socket) => {
+        let buf = "";
+        sock.on("data", (chunk) => {
+          buf += chunk.toString();
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const msg = JSON.parse(buf.slice(0, nl)) as { t: string };
+            buf = buf.slice(nl + 1);
+            seen.push(msg.t);
+            if (msg.t === "hello") {
+              sock.write(`${JSON.stringify({ t: "hello", version: behaviour.version, protocol: DAEMON_PROTOCOL, pid: 1 })}\n`);
+              if (behaviour.restartOnHello) {
+                setImmediate(() => {
+                  sock.destroy();
+                  srv.close();
+                });
+              }
+            } else if (msg.t === "machine-changed") {
+              const reply = behaviour.machineChanged === "error" ? { t: "error", message: "nope" } : { t: "ok" };
+              sock.write(`${JSON.stringify(reply)}\n`);
+            }
+          }
+        });
+        sock.on("error", () => undefined);
+      });
+      servers.push(srv);
+      await new Promise<void>((resolve) => srv.listen(path, resolve));
+    }
+
+    async function runPair(connect: () => Promise<DaemonConnection | null>) {
+      dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+      writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+      const errors: string[] = [];
+      const fetchImpl = (async () =>
+        new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch;
+      const code = await runCli(["pair"], {
+        caderoDir: dir,
+        env: {},
+        fetchImpl,
+        stdout: () => undefined,
+        stderr: (l) => errors.push(l),
+        connect,
+      });
+      return { code, errors };
+    }
+
+    function sockPath(): string {
+      return join(mkdtempSync(join(tmpdir(), "cd-")), "d.sock");
+    }
+
+    it("a current daemon is told the machine changed, without warnings", async () => {
+      const path = sockPath();
+      const seen: string[] = [];
+      await fakeDaemon(path, { version: CADERO_VERSION }, seen);
+      const { code, errors } = await runPair(() => DaemonConnection.connect(path));
+      expect(code).toBe(0);
+      expect(seen).toEqual(["hello", "machine-changed"]);
+      expect(errors).toEqual([]);
+    });
+
+    it("an older daemon that stays up (live sessions) gets a clear restart warning", async () => {
+      const path = sockPath();
+      const seen: string[] = [];
+      await fakeDaemon(path, { version: "0.0.1-old" }, seen);
+      const { code, errors } = await runPair(() => DaemonConnection.connect(path));
+      expect(code).toBe(0);
+      expect(seen[0]).toBe("hello");
+      expect(errors).toEqual([PAIR_BUSY]);
+    });
+
+    it("an older idle daemon that restarts is reconnected and told, without warnings", async () => {
+      const oldPath = sockPath();
+      const newPath = sockPath();
+      const seenOld: string[] = [];
+      const seenNew: string[] = [];
+      await fakeDaemon(oldPath, { version: "0.0.1-old", restartOnHello: true }, seenOld);
+      await fakeDaemon(newPath, { version: CADERO_VERSION }, seenNew);
+      let calls = 0;
+      const { errors } = await runPair(() => DaemonConnection.connect(calls++ === 0 ? oldPath : newPath));
+      expect(seenOld).toEqual(["hello"]);
+      expect(seenNew).toEqual(["hello", "machine-changed"]);
+      expect(errors).toEqual([]);
+    });
+
+    it("warns when the daemon refuses machine-changed or cannot be reached", async () => {
+      const path = sockPath();
+      await fakeDaemon(path, { version: CADERO_VERSION, machineChanged: "error" }, []);
+      expect((await runPair(() => DaemonConnection.connect(path))).errors).toEqual([PAIR_UNREACHABLE]);
+      expect((await runPair(async () => null)).errors).toEqual([PAIR_UNREACHABLE]);
+      expect(
+        (await runPair(async () => {
+          throw new Error("spawn failed");
+        })).errors,
+      ).toEqual([PAIR_UNREACHABLE]);
+    });
   });
 });

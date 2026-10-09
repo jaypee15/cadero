@@ -80,7 +80,7 @@ async function safeConnect(connect: () => Promise<DaemonConnection | null>): Pro
   }
 }
 
-async function hello(conn: DaemonConnection): Promise<Extract<DaemonMessage, { t: "hello" }> | null> {
+export async function hello(conn: DaemonConnection): Promise<Extract<DaemonMessage, { t: "hello" }> | null> {
   try {
     return await conn.request({ t: "hello", version: CADERO_VERSION, protocol: DAEMON_PROTOCOL }, "hello", 1000);
   } catch {
@@ -89,7 +89,7 @@ async function hello(conn: DaemonConnection): Promise<Extract<DaemonMessage, { t
   }
 }
 
-function closedWithin(conn: DaemonConnection, ms: number): Promise<boolean> {
+export function closedWithin(conn: DaemonConnection, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), ms);
     conn.onClose(() => {

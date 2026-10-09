@@ -16,7 +16,7 @@ import type { AgentName } from "./intercept.js";
 import { DaemonConnection, ensureDaemon, spawnDetachedDaemon } from "./daemon/client.js";
 import { daemonPaths } from "./daemon/paths.js";
 import { DaemonAlreadyRunningError, DaemonServer } from "./daemon/server.js";
-import { formatSessions, runAttach, runLauncher, type TerminalIO } from "./launcher.js";
+import { closedWithin, formatSessions, hello, runAttach, runLauncher, type TerminalIO } from "./launcher.js";
 import { MIRROR_HOUSEKEEPING, stripAll } from "./terminalSequences.js";
 import { CADERO_VERSION } from "./version.js";
 
@@ -58,6 +58,46 @@ Usage:
   cadero daemon                         Run the daemon in the foreground (started automatically)
   cadero --help                         Show this help
 `;
+
+const PAIR_DAEMON_BUSY =
+  "Phone access will start after the Cadero daemon restarts (it is running an older version with live sessions).";
+const PAIR_DAEMON_UNREACHABLE =
+  "Could not reach the Cadero daemon — phone access starts the next time you run `cadero claude`.";
+
+/**
+ * Tells the daemon the machine identity changed. An older daemon restarts
+ * itself on hello only when idle; one hosting live sessions keeps running its
+ * old code, which may not serve the new machine at all — so that case is
+ * reported rather than assumed to have worked.
+ */
+async function notifyDaemonOfMachine(
+  connect: () => Promise<DaemonConnection | null>,
+): Promise<"ok" | "busy-older" | "unreachable"> {
+  let conn = await connect().catch(() => null);
+  if (!conn) return "unreachable";
+  let reply = await hello(conn);
+  if (reply && reply.version !== CADERO_VERSION) {
+    if (!(await closedWithin(conn, 1000))) {
+      // Still up: an older daemon with live sessions. Ask it anyway (it may
+      // already understand machine.json), but do not promise phone access.
+      await conn.request({ t: "machine-changed" }, "ok").catch(() => undefined);
+      conn.close();
+      return "busy-older";
+    }
+    conn = await connect().catch(() => null);
+    if (!conn) return "unreachable";
+    reply = await hello(conn);
+  }
+  if (!reply) return "unreachable";
+  try {
+    await conn.request({ t: "machine-changed" }, "ok");
+    return "ok";
+  } catch {
+    return "unreachable";
+  } finally {
+    conn.close();
+  }
+}
 
 export async function runCli(argv: string[], opts: RunOptions = {}): Promise<number> {
   const out = opts.stdout ?? ((line: string) => console.log(line));
@@ -171,15 +211,14 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     out(`Scan with the Cadero app to add "${machine.label}". Relay: ${machine.relayUrl}`);
     if (rotated) out("Phones paired before must scan this new code.");
     // Bring the daemon up (or tell the running one) so the phone sees this
-    // machine right away. Failure is fine: the next `cadero claude` starts it.
+    // machine right away. Pairing itself succeeded either way, but the user
+    // must learn when the phone will not see this machine yet.
     const connect =
       opts.connect ??
       (() => ensureDaemon({ paths, spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env) }));
-    const conn = await connect().catch(() => null);
-    if (conn) {
-      await conn.request({ t: "machine-changed" }, "ok").catch(() => undefined);
-      conn.close();
-    }
+    const notified = await notifyDaemonOfMachine(connect);
+    if (notified === "busy-older") err(PAIR_DAEMON_BUSY);
+    else if (notified === "unreachable") err(PAIR_DAEMON_UNREACHABLE);
     return 0;
   }
 
