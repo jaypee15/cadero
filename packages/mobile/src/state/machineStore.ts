@@ -1,0 +1,349 @@
+// packages/mobile/src/state/machineStore.ts
+import { importSessionKey, type MachineSession, type WireEvent } from "@cadero/protocol";
+import { MobileSocket } from "../realtime/socket";
+import type { PairingInput, SocketFactory, SocketLike, TerminalSink } from "./sessionStore";
+import { createIndexedDbMachineStorage, type MachineStorage, type StoredMachine } from "./machineStorage";
+
+export type MachinePhase = "connecting" | "online" | "offline" | "rejected" | "signed-out";
+
+export interface MachineSessionView {
+  id: string;
+  agent: MachineSession["agent"];
+  cwd: string;
+  title: string;
+  startedAt: number;
+  deskAttached: boolean;
+  ended: boolean;
+  endedReason?: string;
+  terminal: string;
+}
+
+export interface MachineView {
+  roomId: string;
+  relayUrl: string;
+  label: string;
+  phase: MachinePhase;
+  reason?: string;
+  sessions: readonly MachineSessionView[];
+}
+
+export interface ActiveTarget {
+  roomId: string;
+  sessionId: string;
+}
+
+export interface MachineSnapshot {
+  machines: readonly MachineView[];
+  active: ActiveTarget | null;
+}
+
+export interface MachineStoreOptions {
+  socketFactory?: SocketFactory;
+  storage?: MachineStorage;
+  terminalLimit?: number;
+  offlineAfterMs?: number;
+  /** Retry delay after a failed first connect (relay unreachable). */
+  reconnectMs?: number;
+}
+
+export interface MachineStore {
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): MachineSnapshot;
+  restore(token: string | null): Promise<void>;
+  addMachine(parsed: PairingInput, token: string): Promise<void>;
+  removeMachine(roomId: string): Promise<void>;
+  setActive(target: ActiveTarget | null): void;
+  setTermDims(dims: { cols: number; rows: number } | undefined): void;
+  setSink(sink: TerminalSink | null): void;
+  sendResize(): void;
+  sendPrompt(prompt: string): Promise<void>;
+}
+
+const REJECTED_REASON = "This machine's pairing is no longer valid — run `cadero pair` on it and scan again.";
+const KEY_REASON = "Key mismatch — scan the machine's current QR again.";
+
+interface MachineRuntime {
+  stored: StoredMachine;
+  phase: MachinePhase;
+  reason?: string;
+  sessions: Map<string, MachineSessionView>;
+  socket: SocketLike | null;
+  offlineTimer?: ReturnType<typeof setTimeout>;
+}
+
+export function createMachineStore(options: MachineStoreOptions = {}): MachineStore {
+  const socketFactory = options.socketFactory ?? ((opts) => new MobileSocket(opts));
+  const storage = options.storage ?? createIndexedDbMachineStorage();
+  const terminalLimit = options.terminalLimit ?? 256_000;
+  const offlineAfterMs = options.offlineAfterMs ?? 5000;
+  const reconnectMs = options.reconnectMs ?? 5000;
+
+  const runtimes = new Map<string, MachineRuntime>();
+  const listeners = new Set<() => void>();
+  let active: ActiveTarget | null = null;
+  let termDims: { cols: number; rows: number } | undefined;
+  let sink: TerminalSink | null = null;
+  let snapshot: MachineSnapshot = { machines: [], active: null };
+
+  function commit(): void {
+    snapshot = {
+      machines: [...runtimes.values()].map((rt) => ({
+        roomId: rt.stored.roomId,
+        relayUrl: rt.stored.relayUrl,
+        label: rt.stored.label,
+        phase: rt.phase,
+        ...(rt.reason !== undefined ? { reason: rt.reason } : {}),
+        sessions: [...rt.sessions.values()].map((s) => ({ ...s })),
+      })),
+      active,
+    };
+    for (const listener of listeners) listener();
+  }
+
+  function persist(): void {
+    void storage.save([...runtimes.values()].map((rt) => rt.stored)).catch(() => undefined);
+  }
+
+  function isActive(roomId: string, sessionId: string): boolean {
+    return active !== null && active.roomId === roomId && active.sessionId === sessionId;
+  }
+
+  function send(rt: MachineRuntime, event: WireEvent): void {
+    void rt.socket?.send(event).catch(() => {
+      /* dropped in a reconnect gap: the next gap re-requests state */
+    });
+  }
+
+  function requestState(rt: MachineRuntime): void {
+    send(rt, { event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
+    if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
+    rt.offlineTimer = setTimeout(() => {
+      rt.offlineTimer = undefined;
+      // The relay link is up but no daemon answered: the computer is asleep,
+      // offline, or not running `cadero`.
+      if (rt.phase === "connecting" || rt.phase === "online") {
+        rt.phase = "offline";
+        commit();
+      }
+    }, offlineAfterMs);
+  }
+
+  function resyncActive(rt: MachineRuntime): void {
+    if (!active || active.roomId !== rt.stored.roomId) return;
+    const session = rt.sessions.get(active.sessionId);
+    if (!session || session.ended) return;
+    session.terminal = "";
+    sink?.clear();
+    if (termDims) {
+      send(rt, { event: "TERMINAL_RESIZE", meta: { session_id: session.id }, payload: termDims });
+    }
+    send(rt, { event: "TERMINAL_CATCHUP_REQUEST", meta: { session_id: session.id }, payload: {} });
+  }
+
+  function applyState(rt: MachineRuntime, sessions: MachineSession[], label: string): void {
+    if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
+    rt.offlineTimer = undefined;
+    rt.phase = "online";
+    rt.reason = undefined;
+    if (label !== rt.stored.label) {
+      rt.stored = { ...rt.stored, label };
+      persist();
+    }
+    const listed = new Set(sessions.map((s) => s.id));
+    for (const s of sessions) {
+      const known = rt.sessions.get(s.id);
+      rt.sessions.set(s.id, {
+        id: s.id,
+        agent: s.agent,
+        cwd: s.cwd,
+        title: s.title,
+        startedAt: s.started_at,
+        deskAttached: s.desk_attached,
+        ended: false,
+        terminal: known?.terminal ?? "",
+      });
+    }
+    for (const session of rt.sessions.values()) {
+      if (!listed.has(session.id) && !session.ended) {
+        session.ended = true;
+        session.endedReason = "session ended";
+      }
+    }
+  }
+
+  function handleEvent(roomId: string, event: WireEvent): void {
+    const rt = runtimes.get(roomId);
+    if (!rt) return;
+    switch (event.event) {
+      case "MACHINE_STATE":
+        applyState(rt, event.payload.sessions, event.payload.machine.label);
+        break;
+      case "TERMINAL_DATA": {
+        const session = rt.sessions.get(event.meta.session_id);
+        if (!session) return;
+        session.terminal = (session.terminal + event.payload.chunk).slice(-terminalLimit);
+        if (isActive(roomId, session.id)) sink?.write(event.payload.chunk);
+        break;
+      }
+      case "SESSION_ENDED": {
+        const session = rt.sessions.get(event.meta.session_id);
+        if (!session) return;
+        session.ended = true;
+        session.endedReason = event.payload.reason;
+        break;
+      }
+      default:
+        return;
+    }
+    commit();
+  }
+
+  async function connect(rt: MachineRuntime, token: string): Promise<void> {
+    const roomId = rt.stored.roomId;
+    rt.phase = "connecting";
+    rt.reason = undefined;
+    rt.socket = socketFactory({
+      relayUrl: rt.stored.relayUrl,
+      roomId,
+      token,
+      sessionKey: await importSessionKey(rt.stored.key),
+      onEvent: (event) => handleEvent(roomId, event),
+      onGap: () => {
+        const current = runtimes.get(roomId);
+        if (!current) return;
+        requestState(current);
+        resyncActive(current);
+      },
+      onClosed: () => {
+        const current = runtimes.get(roomId);
+        if (!current) return;
+        current.phase = "rejected";
+        current.reason = REJECTED_REASON;
+        commit();
+      },
+      onFatal: () => {
+        const current = runtimes.get(roomId);
+        if (!current) return;
+        current.phase = "rejected";
+        current.reason = KEY_REASON;
+        commit();
+      },
+    });
+    commit();
+    const socket = rt.socket;
+    try {
+      await socket.connect();
+    } catch {
+      // First connect failed (relay unreachable). MobileSocket only reports
+      // gaps after a first success, so start over with a fresh socket later
+      // instead of waiting on one that would never ask for state.
+      await socket.close().catch(() => undefined);
+      if (runtimes.get(roomId) !== rt) return;
+      rt.phase = "offline";
+      commit();
+      setTimeout(() => {
+        if (runtimes.get(roomId) === rt && rt.socket === socket) void connect(rt, token).catch(() => undefined);
+      }, reconnectMs);
+      return;
+    }
+    requestState(rt);
+    resyncActive(rt);
+  }
+
+  const store: MachineStore = {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot() {
+      return snapshot;
+    },
+    async restore(token) {
+      for (const stored of await storage.load()) {
+        if (runtimes.has(stored.roomId)) continue;
+        const rt: MachineRuntime = { stored, phase: "signed-out", sessions: new Map(), socket: null };
+        runtimes.set(stored.roomId, rt);
+        if (token) void connect(rt, token).catch(() => undefined);
+      }
+      commit();
+    },
+    async addMachine(parsed, token) {
+      const existing = runtimes.get(parsed.room);
+      if (existing) {
+        // Re-scanning the same machine (e.g. after --rotate kept the room): refresh key/label.
+        await existing.socket?.close();
+        runtimes.delete(parsed.room);
+      }
+      const rt: MachineRuntime = {
+        stored: {
+          roomId: parsed.room,
+          relayUrl: parsed.relay,
+          key: parsed.key,
+          label: parsed.label ?? "Computer",
+          addedAt: Date.now(),
+        },
+        phase: "connecting",
+        sessions: new Map(),
+        socket: null,
+      };
+      runtimes.set(parsed.room, rt);
+      persist();
+      commit();
+      await connect(rt, token);
+    },
+    async removeMachine(roomId) {
+      const rt = runtimes.get(roomId);
+      if (!rt) return;
+      if (rt.offlineTimer) clearTimeout(rt.offlineTimer);
+      runtimes.delete(roomId);
+      if (active?.roomId === roomId) active = null;
+      persist();
+      commit();
+      await rt.socket?.close();
+    },
+    setActive(target) {
+      if (target === null) {
+        if (active === null) return;
+        active = null;
+        commit();
+        return;
+      }
+      if (active && active.roomId === target.roomId && active.sessionId === target.sessionId) return;
+      const rt = runtimes.get(target.roomId);
+      if (!rt || !rt.sessions.has(target.sessionId)) return;
+      active = { ...target };
+      resyncActive(rt);
+      commit();
+    },
+    setTermDims(dims) {
+      termDims = dims;
+    },
+    setSink(next) {
+      sink = next;
+    },
+    sendResize() {
+      if (!active || !termDims) return;
+      const rt = runtimes.get(active.roomId);
+      const session = rt?.sessions.get(active.sessionId);
+      if (!rt || !session || session.ended) return;
+      send(rt, { event: "TERMINAL_RESIZE", meta: { session_id: session.id }, payload: termDims });
+    },
+    async sendPrompt(prompt) {
+      if (!active) return;
+      const rt = runtimes.get(active.roomId);
+      const session = rt?.sessions.get(active.sessionId);
+      if (!rt || !session || session.ended || rt.phase !== "online" || !rt.socket) return;
+      await rt.socket.send({
+        event: "EXECUTE_AGENT_PROMPT",
+        meta: { session_id: session.id },
+        payload: { prompt },
+      });
+    },
+  };
+
+  return store;
+}
+
+// App-level singleton, like defaultSessionStore. IndexedDB is probed lazily
+// on restore(), so SSR module load stays side-effect free.
+export const defaultMachineStore: MachineStore = createMachineStore();
