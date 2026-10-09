@@ -183,7 +183,8 @@ describe("machines flow", () => {
     render(<CaderoApp store={store} machineStore={machineStore} />);
 
     const signIn = await screen.findByRole("link", { name: "Sign in to connect" });
-    expect(signIn.getAttribute("href")).toContain("/v1/oauth/login");
+    // The machine's own relay signs the user in, not whatever origin served the app.
+    expect(signIn.getAttribute("href")).toBe("http://relay.test/v1/oauth/login");
     expect(screen.getByText("MacBook")).toBeDefined();
     expect(machineSockets).toHaveLength(0);
   });
@@ -213,16 +214,41 @@ describe("machines flow", () => {
     }
   });
 
-  it("consumes a machine #pair= deep link and clears its stash", async () => {
+  it("asks before adding a machine from a #pair= deep link, then adds it and clears its stash", async () => {
     sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
-    const { store, machineStore, machineSockets, legacySockets } = harness([]);
+    const { store, machineStore, machineSockets, legacySockets, storage } = harness([]);
+    const payload = `cadero://p?r=http%3A%2F%2Frelay.test&m=${ROOM}&k=${"A".repeat(43)}&l=Studio&t=m`;
+    window.location.hash = `#pair=${encodeURIComponent(payload)}`;
+    render(<CaderoApp store={store} machineStore={machineStore} />);
+
+    // A link anyone could send must not silently pair a computer.
+    expect(await screen.findByText("Add computer 'Studio' via relay relay.test?")).toBeDefined();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(machineSockets).toHaveLength(0);
+    expect(await storage.load()).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(machineSockets).toHaveLength(1));
+    expect(machineSockets[0].opts.roomId).toBe(ROOM);
+    expect(legacySockets).toHaveLength(0);
+    expect(sessionStorage.getItem("cadero_pairing_stash")).toBeNull();
+    expect(screen.queryByText(/Add computer/)).toBeNull();
+  });
+
+  it("cancelling a machine deep link discards it: nothing stored, no socket, stash cleared", async () => {
+    sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
+    const { store, machineStore, machineSockets, storage } = harness([]);
     const payload = `cadero://p?r=http%3A%2F%2Frelay.test&m=${ROOM}&k=${"A".repeat(43)}&t=m`;
     window.location.hash = `#pair=${encodeURIComponent(payload)}`;
     render(<CaderoApp store={store} machineStore={machineStore} />);
 
-    await waitFor(() => expect(machineSockets).toHaveLength(1));
-    expect(legacySockets).toHaveLength(0);
+    expect(await screen.findByText("Add computer 'Computer' via relay relay.test?")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText(/Add computer/)).toBeNull();
     expect(sessionStorage.getItem("cadero_pairing_stash")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(machineSockets).toHaveLength(0);
+    expect(await storage.load()).toEqual([]);
   });
 
   it("keeps already-paired machines in storage when a deep link pairs another during restore", async () => {
@@ -233,6 +259,7 @@ describe("machines flow", () => {
     window.location.hash = `#pair=${encodeURIComponent(payload)}`;
     render(<CaderoApp store={store} machineStore={machineStore} />);
 
+    fireEvent.click(await screen.findByRole("button", { name: "Add" }));
     await waitFor(() => expect(machineSockets).toHaveLength(2));
     await waitFor(async () => {
       const saved = await storage.load();

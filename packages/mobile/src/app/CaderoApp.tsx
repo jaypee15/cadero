@@ -16,6 +16,7 @@ import { PromptInput } from "../components/PromptInput";
 import { GapBanner } from "../components/GapBanner";
 import { Wordmark } from "../components/Wordmark";
 import { MachinesPanel } from "../components/MachinesPanel";
+import { ConfirmMachinePairing } from "../components/ConfirmMachinePairing";
 import {
   clearPairingStash,
   readOAuthTokenFromHash,
@@ -52,6 +53,7 @@ export function CaderoApp({
   const [manualPayload, setManualPayload] = useState("");
   const [scanning, setScanning] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  const [pendingMachine, setPendingMachine] = useState<ParsedPairing | null>(null);
   const tokenRef = useRef<string | null>(null);
 
   // Exactly one store owns the shared terminal: the active machine session's
@@ -222,13 +224,24 @@ export function CaderoApp({
     void machineStore.restore(tokenRef.current);
     const stashed = readPairingStash();
     if (stashed && tokenRef.current) {
-      // Cleared before pairing: a machine payload carries its long-lived key.
-      clearPairingStash();
+      let parsed: ParsedPairing;
       try {
-        void startSession(parsePairingPayload(stashed));
+        parsed = parsePairingPayload(stashed);
       } catch {
+        clearPairingStash();
         setError("invalid pairing payload in deep link");
+        return;
       }
+      if (parsed.kind === "machine") {
+        // A link can come from anyone: a machine (long-lived access to the
+        // phone's attention) is added only after the user confirms it. The
+        // stash stays until they decide, so a reload asks again.
+        setPendingMachine(parsed);
+        void store.restore();
+        return;
+      }
+      clearPairingStash();
+      void startSession(parsed);
       return;
     }
     void store.restore();
@@ -501,10 +514,25 @@ export function CaderoApp({
           onRemove={(roomId) => void machineStore.removeMachine(roomId)}
           onPair={() => setPairingOpen(true)}
           onClose={snapshot.sessions.length > 0 || machineMode ? () => setMachinesOpen(false) : undefined}
-          signInUrl={`${window.location.origin}/v1/oauth/login`}
         />
       )}
       {showPairing && pairingPanel}
+      {pendingMachine && (
+        <ConfirmMachinePairing
+          label={pendingMachine.label ?? "Computer"}
+          relay={pendingMachine.relay}
+          onAdd={() => {
+            // Cleared before pairing: a machine payload carries its long-lived key.
+            clearPairingStash();
+            setPendingMachine(null);
+            void startSession(pendingMachine);
+          }}
+          onCancel={() => {
+            clearPairingStash();
+            setPendingMachine(null);
+          }}
+        />
+      )}
     </>
   );
 }

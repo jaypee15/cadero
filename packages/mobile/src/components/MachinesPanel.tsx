@@ -2,6 +2,7 @@
 "use client";
 
 import type { ActiveTarget, MachineView } from "../state/machineStore";
+import { loginUrl } from "../app/oauth";
 
 const STATUS: Record<MachineView["phase"], string> = {
   online: "Online",
@@ -18,7 +19,6 @@ export function MachinesPanel({
   onRemove,
   onPair,
   onClose,
-  signInUrl,
 }: {
   machines: readonly MachineView[];
   active: ActiveTarget | null;
@@ -26,7 +26,6 @@ export function MachinesPanel({
   onRemove(roomId: string): void;
   onPair(): void;
   onClose?(): void;
-  signInUrl: string;
 }) {
   return (
     <main className="fixed inset-0 z-20 flex min-h-dvh flex-col gap-4 overflow-y-auto bg-surface-0 px-4 py-6">
@@ -57,7 +56,8 @@ export function MachinesPanel({
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-ink">{machine.label}</p>
               {machine.phase === "signed-out" ? (
-                <a href={signInUrl} className="text-xs font-medium text-accent underline underline-offset-4">
+                // The token must come from the relay this machine's room lives on.
+                <a href={loginUrl(machine.relayUrl)} className="text-xs font-medium text-accent underline underline-offset-4">
                   {STATUS[machine.phase]}
                 </a>
               ) : (
