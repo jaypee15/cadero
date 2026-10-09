@@ -1,9 +1,11 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer, type Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { DaemonConnection } from "../src/daemon/client.js";
+import { encodeMessage, LineDecoder, type ClientMessage, type DaemonMessage } from "../src/daemon/ipc.js";
 import { daemonPaths, type DaemonPaths } from "../src/daemon/paths.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { runAttach, runLauncher, type TerminalIO } from "../src/launcher.js";
@@ -99,7 +101,9 @@ describe("runLauncher", () => {
     });
     await term.until("ready");
     conn!.close(); // window closed
-    expect(await done).toBe(0);
+    expect(await done).toBe(1); // lost connection, not an agent exit
+    expect(term.text).toContain("\x1b[?1049l\x1b[?25h"); // terminal reset
+    expect(term.errors).toEqual(["cadero: lost connection to the daemon"]);
     expect(server.sessionCount()).toBe(1);
 
     const back = new FakeTerminal();
@@ -211,5 +215,137 @@ describe("runAttach", () => {
     expect(await runAttach({ io: many.io(), connect: connectTo(paths) })).toBe(1);
     expect(many.errors[0]).toBe("cadero: several live sessions — pass one: cadero attach <id>");
     expect(many.errors.slice(1).join("\n")).toMatch(/s_[0-9a-f]{6}\s+claude/);
+  });
+});
+
+/** A scripted daemon: answers hello (overridable), then lets the test script everything else. */
+async function fakeDaemon(
+  onMessage: (msg: ClientMessage, socket: Socket, reply: (m: DaemonMessage) => void) => void,
+  helloReply: Partial<Extract<DaemonMessage, { t: "hello" }>> = {},
+): Promise<() => Promise<DaemonConnection>> {
+  const dir = mkdtempSync(join(tmpdir(), "cl-"));
+  const socketPath = join(dir, "s");
+  const sockets: Socket[] = [];
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    const decoder = new LineDecoder();
+    const reply = (m: DaemonMessage) => socket.write(encodeMessage(m));
+    socket.on("error", () => undefined);
+    socket.on("data", (chunk) => {
+      for (const raw of decoder.push(chunk)) {
+        const msg = raw as ClientMessage;
+        if (msg.t === "hello") reply({ t: "hello", version: "0.1.0", protocol: 1, pid: 1, ...helloReply });
+        else onMessage(msg, socket, reply);
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(socketPath, r));
+  cleanups.push(async () => {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return () => DaemonConnection.connect(socketPath);
+}
+
+describe("fail open before the session is attached", () => {
+  async function launchAgainst(
+    connect: () => Promise<DaemonConnection | null>,
+    extra: { attachTimeoutMs?: number } = {},
+  ): Promise<{ code: number; errors: string[]; calls: string[] }> {
+    const { paths, env, binDir } = setup();
+    const term = new FakeTerminal();
+    const calls: string[] = [];
+    const code = await runLauncher({
+      agent: "claude",
+      args: [],
+      cwd: process.cwd(),
+      env,
+      paths,
+      io: term.io(),
+      connect,
+      execDirect: (command) => {
+        calls.push(command);
+        return 4;
+      },
+      ...extra,
+    });
+    expect(calls).toEqual([join(binDir, "claude")]);
+    expect(code).toBe(4);
+    return { code, errors: term.errors, calls };
+  }
+  const notice = "cadero: daemon unavailable — running claude without Cadero";
+
+  it("when the daemon rejects create", async () => {
+    const { paths } = setup();
+    const server = new DaemonServer({
+      paths,
+      version: "0.1.0",
+      spawn: () => {
+        throw new Error("no pty");
+      },
+    });
+    await server.listen();
+    cleanups.push(() => server.close());
+    const { errors } = await launchAgainst(connectTo(paths));
+    expect(errors).toEqual([notice]);
+  });
+
+  it("when the connection closes before attached", async () => {
+    const connect = await fakeDaemon((msg, socket) => {
+      if (msg.t === "create") socket.destroy();
+    });
+    const { errors } = await launchAgainst(connect);
+    expect(errors).toEqual([notice]);
+  });
+
+  it("when no attached arrives in time", async () => {
+    const connect = await fakeDaemon(() => undefined);
+    const { errors } = await launchAgainst(connect, { attachTimeoutMs: 100 });
+    expect(errors).toEqual([notice]);
+  });
+
+  it("on a protocol mismatch", async () => {
+    let created = false;
+    const connect = await fakeDaemon(() => (created = true), { protocol: 99 });
+    const { errors } = await launchAgainst(connect);
+    expect(errors).toEqual([notice]);
+    expect(created).toBe(false);
+  });
+
+  it("when connect throws", async () => {
+    const { errors } = await launchAgainst(async () => {
+      throw new Error("boom");
+    });
+    expect(errors).toEqual([notice]);
+  });
+});
+
+describe("after attached", () => {
+  it("a stray error is printed but does not end the session", async () => {
+    const connect = await fakeDaemon((msg, _socket, reply) => {
+      if (msg.t !== "create") return;
+      reply({ t: "attached", id: "s_000001", replay: "ready\n" });
+      reply({ t: "error", message: "boom" });
+      reply({ t: "output", data: "still here\n" });
+      reply({ t: "exit", code: 5 });
+    });
+    const { paths, env } = setup();
+    const term = new FakeTerminal();
+    const code = await runLauncher({ agent: "claude", args: [], cwd: process.cwd(), env, paths, io: term.io(), connect });
+    expect(code).toBe(5);
+    expect(term.text).toContain("still here");
+    expect(term.errors).toEqual(["cadero: boom"]);
+  });
+});
+
+describe("runAttach list failure", () => {
+  it("returns 1 with the daemon's message", async () => {
+    const connect = await fakeDaemon((msg, _socket, reply) => {
+      if (msg.t === "list") reply({ t: "error", message: "boom" });
+    });
+    const term = new FakeTerminal();
+    expect(await runAttach({ io: term.io(), connect })).toBe(1);
+    expect(term.errors).toEqual(["cadero: boom"]);
   });
 });
