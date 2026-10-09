@@ -5,10 +5,9 @@ import { basename } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadCredentials, saveCredentials, CADERO_DIR_DEFAULT } from "./credentials.js";
 import { pollForAccessToken, requestDeviceCode } from "./ghDevice.js";
-import { importSessionKey } from "@cadero/protocol";
 import { pairSession } from "./pairing.js";
 import { printPairingQr } from "./pairingQr.js";
-import { MachineBridge } from "./daemon/machineBridge.js";
+import { createPhoneAccess } from "./daemon/phoneAccess.js";
 import { createMachine, defaultMachineLabel, loadMachine, machinePairingPayload, saveMachine } from "./machine.js";
 import { CaderoSocket } from "./socket.js";
 import { AgentSession, INTERCEPT_TIMEOUT_MS } from "./session.js";
@@ -146,8 +145,12 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     let relayOverride: string | undefined;
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--rotate") rotate = true;
-      else if (rest[i] === "--name") name = rest[++i];
-      else if (rest[i] === "--relay-url") relayOverride = rest[++i];
+      else if (rest[i] === "--name") name = rest[++i]?.trim();
+      else if (rest[i] === "--relay-url") relayOverride = rest[++i]?.replace(/\/+$/, "");
+    }
+    if (name !== undefined && name.length === 0) {
+      err("cadero: --name needs a non-empty value");
+      return 1;
     }
     const relayUrl = relayOverride ?? env.CADERO_RELAY_URL ?? DEFAULT_RELAY_URL;
     let machine = await loadMachine(caderoDir);
@@ -182,42 +185,21 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
 
   if (command === "daemon") {
     const log = (line: string) => out(`[${new Date().toISOString()}] ${line}`);
-    let bridge: MachineBridge | undefined;
-    // Phone access is optional: without a paired machine or a login the
-    // daemon runs local-only, and relay trouble never touches local sessions.
-    const startBridge = async (): Promise<void> => {
-      const previous = bridge;
-      bridge = undefined;
-      await previous?.stop();
-      const machine = await loadMachine(caderoDir);
-      const creds = await loadCredentials(caderoDir);
-      if (!machine || !creds) {
-        log("phone access off — run `cadero pair` to pair this machine");
-        return;
-      }
-      const socket = new CaderoSocket({
-        relayUrl: machine.relayUrl,
-        roomId: machine.roomId,
-        token: creds.githubToken,
-        sessionKey: await importSessionKey(machine.key),
-        sessionId: "machine",
-        onOpen: () => bridge?.sendState(),
-        onClose: (code, reason) => log(`relay refused the machine room (${code} ${reason}) — run \`cadero pair\``),
-        onFatal: () => log("a phone used the wrong key — run `cadero pair --rotate` if this persists"),
-      });
-      const next = new MachineBridge({ label: machine.label, source: server, socket, log });
-      bridge = next;
-      void next.start();
-      log(`phone access on: "${machine.label}" via ${machine.relayUrl}`);
-    };
     const server = new DaemonServer({
       paths,
       version: CADERO_VERSION,
       log,
       // Exit so the next launcher starts the upgraded daemon.
       onVersionMismatch: () => void server.close().then(() => process.exit(0)),
-      onChange: (change) => bridge?.handleChange(change),
-      onMachineChanged: () => void startBridge().catch((e) => log(String(e))),
+      onChange: (change) => phone.handleChange(change),
+      onMachineChanged: () => void phone.reload().catch((e) => log(String(e))),
+    });
+    // Phone access is optional: without a paired machine or a login the
+    // daemon runs local-only, and relay trouble never touches local sessions.
+    const phone = createPhoneAccess({
+      caderoDir,
+      source: { listSessions: () => server.listSessions(), getSession: (id) => server.getSession(id) },
+      log,
     });
     try {
       await server.listen();
@@ -233,10 +215,10 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       log(`uncaught exception (continuing): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
     });
     out(`cadero daemon ${CADERO_VERSION} listening on ${paths.socket}`);
-    void startBridge().catch((e) => log(String(e)));
+    void phone.reload().catch((e) => log(String(e)));
     const shutdown = () =>
       void (async () => {
-        await bridge?.stop();
+        await phone.stop();
         await server.close();
         process.exit(0);
       })();

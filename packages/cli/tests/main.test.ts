@@ -198,6 +198,30 @@ describe("runCli", () => {
     expect(errors).toEqual(["not logged in; run: cadero login"]);
   });
 
+  it("pair rejects a blank --name and trims trailing slashes on --relay-url", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const errors: string[] = [];
+    const base = { caderoDir: dir, env: {}, connect: async () => null, stderr: (l: string) => errors.push(l) };
+    expect(await runCli(["pair", "--name", "   "], base)).toBe(1);
+    expect(errors).toEqual(["cadero: --name needs a non-empty value"]);
+    const urls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 });
+    }) as typeof fetch;
+    const lines: string[] = [];
+    expect(
+      await runCli(["pair", "--name", " Desk ", "--relay-url", "https://r.example//"], {
+        ...base,
+        fetchImpl,
+        stdout: (l) => lines.push(l),
+      }),
+    ).toBe(0);
+    expect(urls).toEqual(["https://r.example/v1/machines"]);
+    expect(lines.join("\n")).toContain('add "Desk". Relay: https://r.example');
+  });
+
   it("pair creates the machine once, reuses it, and rotates on request", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
     writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
