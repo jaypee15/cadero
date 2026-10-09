@@ -22,6 +22,12 @@ export interface CaderoSocketOptions {
   sessionId: string;
   onClose?: (code: number, reason: string) => void;
   onFatal?: (error: EnvelopeError) => void;
+  /** No frame (or relay ping) for this long forces a reconnect. */
+  staleAfterMs?: number;
+  /** How often staleness is checked. */
+  staleCheckMs?: number;
+  /** Called after every successful (re)connect. */
+  onOpen?: () => void;
 }
 
 export class CaderoSocket {
@@ -75,10 +81,17 @@ export class CaderoSocket {
             /* send failure on a dying socket: staleness/close path owns recovery */
           });
         }, HEARTBEAT_INTERVAL_MS);
-        this.staleTimer = setInterval(() => this.maybeForceReconnect(), 5000);
+        this.staleTimer = setInterval(() => this.maybeForceReconnect(), this.opts.staleCheckMs ?? 5000);
+        this.opts.onOpen?.();
         resolve();
       });
       ws.on("message", (data) => this.handleRaw(data.toString()));
+      // The relay pings every 20s. An idle daemon with no phone receives no
+      // frames, so pings are its only proof the link is alive; without this
+      // it would tear down a healthy connection every ~45s.
+      ws.on("ping", () => {
+        this.lastReceivedAt = Date.now();
+      });
       ws.on("close", (code, reason) => this.handleClose(code, reason.toString()));
       ws.on("error", () => {
         if (!settled) {
@@ -121,7 +134,7 @@ export class CaderoSocket {
     if (this.closedByUser || this.reconnectDisabled) return;
     const ws = this.ws;
     if (!ws || ws.readyState !== 1) return;
-    if (Date.now() - this.lastReceivedAt <= STALE_AFTER_MS) return;
+    if (Date.now() - this.lastReceivedAt <= (this.opts.staleAfterMs ?? STALE_AFTER_MS)) return;
     ws.close(); // handleClose schedules the reconnect with backoff
   }
 

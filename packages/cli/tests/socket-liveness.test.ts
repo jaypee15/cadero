@@ -1,0 +1,56 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer } from "ws";
+import { generateSessionKey } from "@cadero/protocol";
+import { CaderoSocket } from "../src/socket.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+async function server(pingEveryMs: number | null): Promise<{ url: string; connections: () => number }> {
+  const wss = new WebSocketServer({ port: 0 });
+  await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+  let count = 0;
+  wss.on("connection", (ws) => {
+    count++;
+    if (pingEveryMs !== null) {
+      const timer = setInterval(() => ws.ping(), pingEveryMs);
+      ws.on("close", () => clearInterval(timer));
+    }
+  });
+  cleanups.push(() => new Promise<void>((resolve) => wss.close(() => resolve())));
+  const port = (wss.address() as { port: number }).port;
+  return { url: `http://127.0.0.1:${port}`, connections: () => count };
+}
+
+async function socketTo(url: string): Promise<CaderoSocket> {
+  const socket = new CaderoSocket({
+    relayUrl: url,
+    roomId: "mach_0000000000000000",
+    token: "t",
+    sessionKey: await generateSessionKey(),
+    sessionId: "machine",
+    staleAfterMs: 200,
+    staleCheckMs: 50,
+  });
+  await socket.connect();
+  cleanups.push(() => socket.close());
+  return socket;
+}
+
+describe("CaderoSocket liveness", () => {
+  it("treats relay pings as liveness — no reconnect churn while idle", async () => {
+    const relay = await server(40);
+    await socketTo(relay.url);
+    await new Promise((r) => setTimeout(r, 700));
+    expect(relay.connections()).toBe(1);
+  });
+
+  it("still reconnects when the link goes silent", async () => {
+    const relay = await server(null);
+    await socketTo(relay.url);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(relay.connections()).toBeGreaterThanOrEqual(2);
+  });
+});
