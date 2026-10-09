@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { Redis } from "ioredis";
-import type { AddressInfo } from "node:net";
+import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { generateSessionKey, encryptEnvelope } from "@cadero/protocol";
 import { createServer } from "../src/server.js";
 import { createRoomStore } from "../src/rooms.js";
+import { AuthUnavailableError } from "../src/auth.js";
 import { awaitMembersReady, joinRoom, leaveRoom, pruneStaleConnections } from "../src/socket.js";
 
 const pruned: number[] = [];
@@ -282,6 +283,21 @@ describe("close-code contract", () => {
     await app.close();
   });
 
+  it("closes with retryable 4403 (not 4401) when GitHub verification is unavailable", async () => {
+    const app = createServer({
+      redisUrl,
+      verifyUser: async () => {
+        throw new AuthUnavailableError("GitHub unavailable");
+      },
+    });
+    await app.listen({ port: 0 });
+    const port = (app.server.address() as AddressInfo).port;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/stream?room_id=room_x&token=t`);
+    const result = await expectClose(ws);
+    expect(result).toEqual({ code: 4403, reason: "auth unavailable" });
+    await app.close();
+  });
+
   it("closes with 4404 for an unknown room", async () => {
     const app = createServer({ redisUrl, verifyUser: async () => "octocat" });
     await app.listen({ port: 0 });
@@ -357,4 +373,105 @@ describe("machine room fail-closed", () => {
     legacy.close();
     await app.close();
   });
+});
+
+// A raw TCP client that completes the WebSocket upgrade but never answers the
+// server's close frame: the relay's "close" event for it only fires after the
+// ws close timeout (30s), so anything the route still holds for it lingers.
+function halfOpenClient(port: number, roomId: string, token: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const sock = netConnect(port, "127.0.0.1", () => {
+      sock.write(
+        `GET /v1/stream?room_id=${roomId}&token=${token} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      );
+    });
+    let buf = Buffer.alloc(0);
+    sock.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const headerEnd = buf.indexOf("\r\n\r\n");
+      // 0x88 = FIN + close opcode: the relay has refused this member.
+      if (headerEnd >= 0 && buf.length > headerEnd + 4 && buf[headerEnd + 4] === 0x88) {
+        resolve(sock);
+      }
+    });
+    sock.on("error", reject);
+  });
+}
+
+describe("refused joins release the room", () => {
+  async function openPair(port: number, roomId: string): Promise<[WebSocket, WebSocket]> {
+    const a = new WebSocket(`ws://127.0.0.1:${port}/v1/stream?room_id=${roomId}&token=good`);
+    const b = new WebSocket(`ws://127.0.0.1:${port}/v1/stream?room_id=${roomId}&token=good`);
+    await Promise.all([
+      new Promise((resolve) => a.once("open", resolve)),
+      new Promise((resolve) => b.once("open", resolve)),
+    ]);
+    // Let both joins finish their Redis subscription before publishing.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return [a, b];
+  }
+
+  async function timeFrame(roomId: string, from: WebSocket, to: WebSocket): Promise<number> {
+    const key = await generateSessionKey();
+    const envelope = await encryptEnvelope(
+      roomId,
+      key,
+      { event: "TERMINAL_DATA", meta: { session_id: "sess_1" }, payload: { chunk: "x" } },
+      { sender: `s-${Math.random()}`, seq: 0 },
+    );
+    const received = once(to);
+    const start = Date.now();
+    from.send(JSON.stringify(envelope));
+    await received;
+    return Date.now() - start;
+  }
+
+  it("a 4401-refused socket that has not finished closing does not delay fanout", async () => {
+    const store = createRoomStore(redisUrl);
+    const roomId = await store.createRoom();
+    store.disconnect();
+    const app = createServer({
+      redisUrl,
+      verifyUser: async (token) => {
+        if (token !== "good") throw new Error("GitHub auth failed");
+        return "octocat";
+      },
+    });
+    await app.listen({ port: 0 });
+    const port = (app.server.address() as AddressInfo).port;
+    const [a, b] = await openPair(port, roomId);
+    const refused = await halfOpenClient(port, roomId, "bad");
+
+    expect(await timeFrame(roomId, a, b)).toBeLessThan(500);
+
+    refused.destroy();
+    a.close();
+    b.close();
+    await app.close();
+  }, 15000);
+
+  it("a 4404-refused socket that has not finished closing does not delay fanout", async () => {
+    const store = createRoomStore(redisUrl);
+    const roomId = await store.createRoom();
+    store.disconnect();
+    const app = createServer({ redisUrl, verifyUser: async () => "octocat" });
+    await app.listen({ port: 0 });
+    const port = (app.server.address() as AddressInfo).port;
+    const [a, b] = await openPair(port, roomId);
+    // The room expires under the live members; a late joiner is refused 4404.
+    const admin = new Redis(redisUrl);
+    await admin.del(`cadero:room:${roomId}`);
+    admin.disconnect();
+    const refused = await halfOpenClient(port, roomId, "good");
+
+    expect(await timeFrame(roomId, a, b)).toBeLessThan(500);
+
+    refused.destroy();
+    a.close();
+    b.close();
+    await app.close();
+  }, 15000);
 });

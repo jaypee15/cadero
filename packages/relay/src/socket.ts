@@ -3,6 +3,7 @@ import { Redis } from "ioredis";
 import { randomBytes } from "node:crypto";
 import type { RawData } from "ws";
 import { EncryptedEnvelopeSchema } from "@cadero/protocol";
+import { AuthUnavailableError } from "./auth.js";
 import { redactForLog } from "./logging.js";
 import { createRoomStore, isMachineRoom } from "./rooms.js";
 
@@ -188,13 +189,22 @@ export function registerStreamRoute(
       let login: string;
       try {
         login = await verifyUser(token);
-      } catch {
-        socket.close(4401, "unauthorized");
+      } catch (err) {
+        // Release the member first so a refused socket never delays fanout
+        // while its close handshake is still in flight.
+        resolveReady();
+        leaveRoom(roomId, member);
+        // 4401 tells clients the token is dead (they stop reconnecting);
+        // a GitHub outage must instead close with the retryable 4403.
+        if (err instanceof AuthUnavailableError) socket.close(4403, "auth unavailable");
+        else socket.close(4401, "unauthorized");
         return;
       }
 
       try {
         if (!(await store.roomExists(roomId))) {
+          resolveReady();
+          leaveRoom(roomId, member);
           socket.close(4404, "unknown room");
           return;
         }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createServer } from "../src/server.js";
 import { createRoomStore } from "../src/rooms.js";
+import { AuthUnavailableError } from "../src/auth.js";
 
 const redisUrl = "redis://127.0.0.1:6379";
 
@@ -37,6 +38,19 @@ describe("POST /v1/pair", () => {
     expect(res.json()).toEqual({ error: "unauthorized" });
     await app.close();
   });
+
+  it("answers 503 (not 401) when GitHub verification is unavailable", async () => {
+    const app = createServer({
+      redisUrl,
+      verifyUser: async () => {
+        throw new AuthUnavailableError("GitHub unavailable");
+      },
+    });
+    const res = await app.inject({ method: "POST", url: "/v1/pair", headers: { authorization: "Bearer t" } });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({ error: "auth unavailable" });
+    await app.close();
+  });
 });
 
 describe("POST /v1/machines", () => {
@@ -56,6 +70,19 @@ describe("POST /v1/machines", () => {
     const app = createServer({ redisUrl, verifyUser: async () => { throw new Error("nope"); } });
     const res = await app.inject({ method: "POST", url: "/v1/machines", headers: { authorization: "Bearer bad" } });
     expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("answers 503 (not 401) when GitHub verification is unavailable", async () => {
+    const app = createServer({
+      redisUrl,
+      verifyUser: async () => {
+        throw new AuthUnavailableError("GitHub unavailable");
+      },
+    });
+    const res = await app.inject({ method: "POST", url: "/v1/machines", headers: { authorization: "Bearer t" } });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({ error: "auth unavailable" });
     await app.close();
   });
 });

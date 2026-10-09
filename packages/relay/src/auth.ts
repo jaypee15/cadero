@@ -75,6 +75,19 @@ export async function exchangeOAuthCode(
   return body.access_token;
 }
 
+/**
+ * GitHub could not answer whether the token is good (5xx, rate limit,
+ * network failure). Distinct from a rejected token: callers must treat it as
+ * retryable, because clients treat 4401/401 as "this token is dead" and stop
+ * reconnecting until the user signs in again.
+ */
+export class AuthUnavailableError extends Error {
+  constructor(message = "GitHub verification unavailable") {
+    super(message);
+    this.name = "AuthUnavailableError";
+  }
+}
+
 interface GitHubUserResponse {
   login?: unknown;
 }
@@ -83,19 +96,37 @@ export async function verifyGitHubUser(
   accessToken: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
-  const res = await fetchImpl("https://api.github.com/user", {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/vnd.github+json",
-      "User-Agent": "cadero-relay",
-    },
-  });
-  if (!res.ok) {
+  let res: Response;
+  try {
+    res = await fetchImpl("https://api.github.com/user", {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "cadero-relay",
+      },
+    });
+  } catch {
+    throw new AuthUnavailableError();
+  }
+  // GitHub signals its primary rate limit with a 403 too; only a 401, or a
+  // 403 that is not a rate limit, says anything about the token itself.
+  const rateLimited =
+    res.status === 429 ||
+    (res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0");
+  if (res.status === 401 || (res.status === 403 && !rateLimited)) {
     throw new Error("GitHub auth failed");
   }
-  const body = (await res.json()) as GitHubUserResponse;
+  if (!res.ok) {
+    throw new AuthUnavailableError();
+  }
+  let body: GitHubUserResponse;
+  try {
+    body = (await res.json()) as GitHubUserResponse;
+  } catch {
+    throw new AuthUnavailableError();
+  }
   if (typeof body.login !== "string" || body.login.length === 0) {
-    throw new Error("GitHub auth failed");
+    throw new AuthUnavailableError();
   }
   return body.login;
 }

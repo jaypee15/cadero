@@ -1,8 +1,9 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import websocket from "@fastify/websocket";
 import { Redis } from "ioredis";
 import { randomBytes } from "node:crypto";
 import {
+  AuthUnavailableError,
   createVerifyUser,
   exchangeOAuthCode,
   OAUTH_STATE_TTL_SECONDS,
@@ -24,6 +25,15 @@ export interface ServerOptions {
     del(key: string): Promise<number>;
     set(key: string, value: string, mode: "EX", ttl: number): Promise<unknown>;
   };
+}
+
+// A GitHub outage is not a bad token: 401 makes clients drop their token, so
+// it is reserved for tokens GitHub actually rejected.
+function rejectAuth(reply: FastifyReply, err: unknown): FastifyReply {
+  if (err instanceof AuthUnavailableError) {
+    return reply.code(503).send({ error: "auth unavailable" });
+  }
+  return reply.code(401).send({ error: "unauthorized" });
 }
 
 export function createServer(options: ServerOptions): FastifyInstance {
@@ -75,8 +85,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     try {
       await verifyUser(token);
-    } catch {
-      return reply.code(401).send({ error: "unauthorized" });
+    } catch (err) {
+      return rejectAuth(reply, err);
     }
     let room_id: string;
     try {
@@ -98,8 +108,8 @@ export function createServer(options: ServerOptions): FastifyInstance {
     let login: string;
     try {
       login = await verifyUser(token);
-    } catch {
-      return reply.code(401).send({ error: "unauthorized" });
+    } catch (err) {
+      return rejectAuth(reply, err);
     }
     let room_id: string;
     try {
