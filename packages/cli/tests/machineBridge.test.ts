@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { WireEvent } from "@cadero/protocol";
+import { WebSocketServer } from "ws";
+import { generateSessionKey, type WireEvent } from "@cadero/protocol";
+import { CaderoSocket } from "../src/socket.js";
 import { HostedSession } from "../src/daemon/hostedSession.js";
 import { MachineBridge, type BridgeSocket } from "../src/daemon/machineBridge.js";
 
@@ -114,28 +116,65 @@ describe("MachineBridge", () => {
     await bridge.stop();
   });
 
-  it("retries the first connect with backoff and stops cleanly", async () => {
+  it("makes one connect attempt and leaves retries to the socket", async () => {
     const socket = new FakeSocket();
-    socket.failConnects = 2;
+    socket.failConnects = 1;
     const bridge = new MachineBridge({
       label: "M",
       socket,
       source: { listSessions: () => [], getSession: () => undefined },
-      retryMinMs: 20,
-      retryMaxMs: 40,
     });
     await bridge.start();
-    expect(socket.connects).toBe(3);
-    expect(socket.states()).toHaveLength(1);
+    expect(socket.connects).toBe(1);
+    expect(socket.states()).toHaveLength(0);
     await bridge.stop();
   });
 
-  it("phone resize is ignored while a desk terminal is attached", async () => {
+  it("keeps exactly one relay connection when the relay comes up late, and none after stop", async () => {
+    const probe = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => probe.once("listening", () => resolve()));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const socket = new CaderoSocket({
+      relayUrl: `http://127.0.0.1:${port}`,
+      roomId: "mach_0000000000000000",
+      token: "t",
+      sessionKey: await generateSessionKey(),
+      sessionId: "machine",
+    });
+    const bridge = new MachineBridge({
+      label: "M",
+      socket,
+      source: { listSessions: () => [], getSession: () => undefined },
+    });
+    await bridge.start(); // relay is down: resolves, socket keeps retrying
+
+    let open = 0;
+    await new Promise((r) => setTimeout(r, 600)); // up before the socket's 1s backoff fires
+    const wss = new WebSocketServer({ port });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    wss.on("connection", (ws) => {
+      open++;
+      ws.on("close", () => open--);
+    });
+    cleanups.push(() => void wss.close());
+
+    await until(() => open === 1);
+    await new Promise((r) => setTimeout(r, 300)); // a leaked duplicate would have connected by now
+    expect(open).toBe(1);
+
+    await bridge.stop();
+    await until(() => open === 0);
+  });
+
+  it("phone resize is ignored while a desk terminal is attached, and applies once it detaches", async () => {
     const sessions = new Map<string, HostedSession>();
-    const s = bash("s_cccccc", 'printf "ready\\n"; sleep 5');
+    const s = bash(
+      "s_cccccc",
+      `trap 'echo "size=$(stty size)"' WINCH; echo ready; while true; do if read -r l; then echo "got=[$l]"; fi; done`,
+    );
     sessions.set(s.id, s);
-    const desk = { send: () => undefined };
-    s.attach(desk, 100, 30);
     const socket = new FakeSocket();
     const bridge = new MachineBridge({
       label: "M",
@@ -143,9 +182,42 @@ describe("MachineBridge", () => {
       source: { listSessions: () => [...sessions.values()], getSession: (id) => sessions.get(id) },
     });
     await bridge.start();
-    expect(socket.states()[0]).toMatchObject({ payload: { sessions: [{ desk_attached: true }] } });
+    await until(() => socket.terminal(s.id).includes("ready"));
+
+    const desk = { send: () => undefined };
+    s.attach(desk, 100, 30);
+    await until(() => socket.terminal(s.id).includes("size=30 100"));
+
     socket.receive({ event: "TERMINAL_RESIZE", meta: { session_id: s.id }, payload: { cols: 40, rows: 10 } });
-    expect(s.remoteResize(40, 10)).toBe(false); // still desk-sized
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: s.id }, payload: { prompt: "marker" } });
+    await until(() => socket.terminal(s.id).includes("got=[marker]"));
+    expect(socket.terminal(s.id)).not.toContain("size=10 40");
+
+    s.detach(desk);
+    socket.receive({ event: "TERMINAL_RESIZE", meta: { session_id: s.id }, payload: { cols: 40, rows: 10 } });
+    await until(() => socket.terminal(s.id).includes("size=10 40"));
+    await bridge.stop();
+  });
+
+  it("never writes disallowed or unaddressed phone events into a PTY", async () => {
+    const sessions = new Map<string, HostedSession>();
+    const s = bash("s_dddddd", 'echo ready; while true; do if read -r l; then echo "got=[$l]"; fi; done');
+    sessions.set(s.id, s);
+    const socket = new FakeSocket();
+    const bridge = new MachineBridge({
+      label: "M",
+      socket,
+      source: { listSessions: () => [...sessions.values()], getSession: (id) => sessions.get(id) },
+    });
+    await bridge.start();
+    await until(() => socket.terminal(s.id).includes("ready"));
+
+    socket.receive({ event: "TERMINAL_DATA", meta: { session_id: s.id }, payload: { chunk: "evil\r" } });
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: "s_nope00" }, payload: { prompt: "ghost" } });
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: s.id }, payload: { prompt: "real" } });
+    await until(() => socket.terminal(s.id).includes("got=[real]"));
+    expect(socket.terminal(s.id)).not.toContain("evil");
+    expect(socket.terminal(s.id)).not.toContain("ghost");
     await bridge.stop();
   });
 });

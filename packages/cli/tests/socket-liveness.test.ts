@@ -8,12 +8,14 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-async function server(pingEveryMs: number | null): Promise<{ url: string; connections: () => number }> {
+async function server(pingEveryMs: number | null): Promise<{ url: string; connections: () => number; closes: () => number }> {
   const wss = new WebSocketServer({ port: 0 });
   await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
   let count = 0;
+  let closes = 0;
   wss.on("connection", (ws) => {
     count++;
+    ws.on("close", () => closes++);
     if (pingEveryMs !== null) {
       const timer = setInterval(() => ws.ping(), pingEveryMs);
       ws.on("close", () => clearInterval(timer));
@@ -21,7 +23,7 @@ async function server(pingEveryMs: number | null): Promise<{ url: string; connec
   });
   cleanups.push(() => new Promise<void>((resolve) => wss.close(() => resolve())));
   const port = (wss.address() as { port: number }).port;
-  return { url: `http://127.0.0.1:${port}`, connections: () => count };
+  return { url: `http://127.0.0.1:${port}`, connections: () => count, closes: () => closes };
 }
 
 async function socketTo(url: string): Promise<CaderoSocket> {
@@ -43,7 +45,10 @@ describe("CaderoSocket liveness", () => {
   it("treats relay pings as liveness — no reconnect churn while idle", async () => {
     const relay = await server(40);
     await socketTo(relay.url);
-    await new Promise((r) => setTimeout(r, 700));
+    // longer than staleAfterMs (200) + the 1000ms reconnect backoff, so a
+    // missed-ping stale close would show up as a second connection
+    await new Promise((r) => setTimeout(r, 1600));
+    expect(relay.closes()).toBe(0);
     expect(relay.connections()).toBe(1);
   });
 

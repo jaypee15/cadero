@@ -64,6 +64,15 @@ export class CaderoSocket {
 
   async connect(): Promise<void> {
     if (this.connecting) return this.connecting;
+    // A caller's connect() and the close handler's scheduled reconnect can
+    // race; a second socket would make this daemon two room members.
+    if (this.ws?.readyState === WebSocket.OPEN) return;
+    if (this.ws && this.ws.readyState !== WebSocket.CLOSED) {
+      this.clearTimers();
+      this.ws.removeAllListeners();
+      this.ws.on("error", () => undefined);
+      this.ws.terminate();
+    }
     this.connecting = new Promise<void>((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(this.streamUrl());
@@ -82,7 +91,11 @@ export class CaderoSocket {
           });
         }, HEARTBEAT_INTERVAL_MS);
         this.staleTimer = setInterval(() => this.maybeForceReconnect(), this.opts.staleCheckMs ?? 5000);
-        this.opts.onOpen?.();
+        try {
+          this.opts.onOpen?.();
+        } catch {
+          // a throwing callback must not leave connect() unsettled
+        }
         resolve();
       });
       ws.on("message", (data) => this.handleRaw(data.toString()));

@@ -20,8 +20,6 @@ export interface MachineBridgeOptions {
   source: SessionSource;
   socket: BridgeSocket;
   log?: (line: string) => void;
-  retryMinMs?: number;
-  retryMaxMs?: number;
 }
 
 /**
@@ -38,21 +36,17 @@ export class MachineBridge {
     this.opts = opts;
   }
 
-  /** Resolves once connected (retrying with backoff), or when stopped. */
+  /** One connect attempt; resolves either way (reconnects belong to the socket). */
   async start(): Promise<void> {
     this.opts.socket.onEvent((event) => this.handleEvent(event));
     for (const session of this.opts.source.listSessions()) this.observe(session);
-    let delay = this.opts.retryMinMs ?? 1000;
-    while (!this.stopped) {
-      try {
-        await this.opts.socket.connect();
-        this.sendState();
-        return;
-      } catch {
-        this.opts.log?.(`relay unreachable; retrying in ${delay}ms`);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        delay = Math.min(delay * 2, this.opts.retryMaxMs ?? 30000);
-      }
+    try {
+      await this.opts.socket.connect();
+      this.sendState();
+    } catch {
+      // The socket's own reconnect owns retries; the daemon pushes state on
+      // every (re)open via onOpen.
+      this.opts.log?.("relay unreachable; reconnecting in the background");
     }
   }
 
@@ -93,6 +87,7 @@ export class MachineBridge {
     const id = session.id;
     const client: HostedClient = {
       send: (msg) => {
+        if (this.stopped) return;
         if (msg.t === "output") {
           this.trySend({ event: "TERMINAL_DATA", meta: { session_id: id }, payload: { chunk: msg.data } });
         } else if (msg.t === "exit") {
