@@ -52,6 +52,16 @@ must own the PTY from process start to intercept prompts, mirror output,
 and keep the viewport in sync; there is no safe way to attach after the
 fact.
 
+## Daemon (preview)
+
+`cadero claude` (or `codex`, `opencode`) runs the agent through a background
+Cadero daemon — any arguments are passed straight through
+(`cadero claude --resume <id>`). The daemon starts automatically on first
+use. Closing the terminal window detaches instead of killing the agent:
+`cadero sessions` lists what is running and `cadero attach [id]` brings it
+back. If the daemon cannot start, the agent simply runs as it normally
+would. Phone access to daemon sessions arrives with machine pairing.
+
 ## Configuration
 
 | Variable | Where | Purpose |

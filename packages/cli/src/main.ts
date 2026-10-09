@@ -10,8 +10,17 @@ import { CaderoSocket } from "./socket.js";
 import { AgentSession, INTERCEPT_TIMEOUT_MS } from "./session.js";
 import { loadConfig } from "./config.js";
 import type { AgentName } from "./intercept.js";
+import { DaemonConnection, ensureDaemon, spawnDetachedDaemon } from "./daemon/client.js";
+import { daemonPaths } from "./daemon/paths.js";
+import { DaemonAlreadyRunningError, DaemonServer } from "./daemon/server.js";
+import { formatSessions, runAttach, runLauncher, type TerminalIO } from "./launcher.js";
+import { CADERO_VERSION } from "./version.js";
 
 export interface RunOptions {
+  /** Terminal for launcher/attach (default: process stdio). */
+  io?: TerminalIO;
+  /** Daemon connector override (tests). */
+  connect?: () => Promise<DaemonConnection | null>;
   env?: NodeJS.ProcessEnv;
   caderoDir?: string;
   cwd?: string;
@@ -35,6 +44,10 @@ Usage:
   cadero start [options]                Pair a session and start the agent
     --agent <claude|opencode|codex>          Agent binary to spawn (default: claude)
     --relay-url <url>                        Relay base URL (default: https://cadero.dev; or set CADERO_RELAY_URL)
+  cadero claude|codex|opencode [args…]  Run the agent through the Cadero daemon (args passed through)
+  cadero attach [id]                    Reattach this terminal to a running session
+  cadero sessions                       List sessions running in the daemon
+  cadero daemon                         Run the daemon in the foreground (started automatically)
   cadero --help                         Show this help
 `;
 
@@ -42,7 +55,7 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
   const out = opts.stdout ?? ((line: string) => console.log(line));
   const err = opts.stderr ?? ((line: string) => console.error(line));
   const env = opts.env ?? process.env;
-  const caderoDir = opts.caderoDir ?? CADERO_DIR_DEFAULT;
+  const caderoDir = opts.caderoDir ?? env.CADERO_DIR ?? CADERO_DIR_DEFAULT;
   const cwd = opts.cwd ?? process.cwd();
   const fetchImpl = opts.fetchImpl ?? fetch;
 
@@ -72,6 +85,70 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     await saveCredentials(caderoDir, { githubToken: token });
     out(`logged in; credentials saved to ${caderoDir}/credentials.json`);
     return 0;
+  }
+
+  const paths = daemonPaths(caderoDir);
+  const io: TerminalIO = opts.io ?? {
+    stdin: process.stdin,
+    stdout: process.stdout,
+    stderr: (line) => err(line),
+  };
+  const connectOnly = opts.connect ?? (() => DaemonConnection.connect(paths.socket, 500).catch(() => null));
+
+  if (command === "claude" || command === "codex" || command === "opencode") {
+    const connect =
+      opts.connect ??
+      (() =>
+        ensureDaemon({
+          paths,
+          spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env),
+        }));
+    return runLauncher({ agent: command, args: rest, cwd, env, paths, io, connect });
+  }
+
+  if (command === "attach") {
+    return runAttach({ id: rest[0], io, connect: connectOnly });
+  }
+
+  if (command === "sessions") {
+    const conn = await connectOnly();
+    if (!conn) {
+      err("cadero: no daemon running");
+      return 1;
+    }
+    try {
+      const { sessions } = await conn.request({ t: "list" }, "sessions");
+      if (sessions.length === 0) out("no live sessions");
+      for (const line of formatSessions(sessions)) out(line);
+      return 0;
+    } finally {
+      conn.close();
+    }
+  }
+
+  if (command === "daemon") {
+    const server = new DaemonServer({
+      paths,
+      version: CADERO_VERSION,
+      log: (line) => out(`[${new Date().toISOString()}] ${line}`),
+      // Exit so the next launcher starts the upgraded daemon.
+      onVersionMismatch: () => void server.close().then(() => process.exit(0)),
+    });
+    try {
+      await server.listen();
+    } catch (error) {
+      if (error instanceof DaemonAlreadyRunningError) {
+        out("cadero daemon already running");
+        return 0;
+      }
+      throw error;
+    }
+    out(`cadero daemon ${CADERO_VERSION} listening on ${paths.socket}`);
+    const shutdown = () => void server.close().then(() => process.exit(0));
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+    process.on("SIGHUP", () => undefined); // detached: ignore terminal hangups
+    return 0; // the server handle keeps the process alive
   }
 
   if (command === "start") {

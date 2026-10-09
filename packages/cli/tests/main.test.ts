@@ -173,4 +173,21 @@ describe("runCli", () => {
     expect(code).toBe(0);
     expect(out.join("\n")).toContain("cadero login");
   });
+
+  it("usage lists the daemon commands", async () => {
+    const lines: string[] = [];
+    expect(await runCli(["--help"], { stdout: (l) => lines.push(l) })).toBe(0);
+    const usage = lines.join("\n");
+    for (const cmd of ["cadero daemon", "cadero claude", "cadero attach", "cadero sessions"]) {
+      expect(usage).toContain(cmd);
+    }
+  });
+
+  it("sessions reports a missing daemon clearly", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    const errors: string[] = [];
+    const code = await runCli(["sessions"], { caderoDir: dir, stderr: (l) => errors.push(l) });
+    expect(code).toBe(1);
+    expect(errors).toEqual(["cadero: no daemon running"]);
+  });
 });
