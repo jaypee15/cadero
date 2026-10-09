@@ -92,6 +92,29 @@ export function createServer(options: ServerOptions): FastifyInstance {
     return { room_id };
   });
 
+  app.post("/v1/machines", async (request, reply) => {
+    const auth = request.headers.authorization ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    let login: string;
+    try {
+      login = await verifyUser(token);
+    } catch {
+      return reply.code(401).send({ error: "unauthorized" });
+    }
+    let room_id: string;
+    try {
+      const store = createRoomStore(options.redisUrl);
+      try {
+        room_id = await store.createMachineRoom(login);
+      } finally {
+        store.disconnect();
+      }
+    } catch {
+      return reply.code(503).send({ error: "relay unavailable" });
+    }
+    return { room_id };
+  });
+
   const oauthRedis = new Redis(options.redisUrl, { maxRetriesPerRequest: 3 });
   oauthRedis.on("error", () => {
     // OAuth state writes/reads fail closed via route handlers; connection

@@ -38,3 +38,24 @@ describe("POST /v1/pair", () => {
     await app.close();
   });
 });
+
+describe("POST /v1/machines", () => {
+  it("creates a machine room owned by the caller", async () => {
+    const app = createServer({ redisUrl, verifyUser: async () => "octocat" });
+    const res = await app.inject({ method: "POST", url: "/v1/machines", headers: { authorization: "Bearer good" } });
+    expect(res.statusCode).toBe(200);
+    const { room_id } = res.json() as { room_id: string };
+    expect(room_id).toMatch(/^mach_[0-9a-f]{16}$/);
+    const store = createRoomStore(redisUrl);
+    expect(await store.roomOwner(room_id)).toBe("octocat");
+    store.disconnect();
+    await app.close();
+  });
+
+  it("rejects an unauthenticated caller", async () => {
+    const app = createServer({ redisUrl, verifyUser: async () => { throw new Error("nope"); } });
+    const res = await app.inject({ method: "POST", url: "/v1/machines", headers: { authorization: "Bearer bad" } });
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+});

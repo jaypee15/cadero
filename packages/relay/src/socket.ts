@@ -185,8 +185,9 @@ export function registerStreamRoute(
       });
 
       let originId = "";
+      let login: string;
       try {
-        await verifyUser(token);
+        login = await verifyUser(token);
       } catch {
         socket.close(4401, "unauthorized");
         return;
@@ -197,6 +198,14 @@ export function registerStreamRoute(
           socket.close(4404, "unknown room");
           return;
         }
+        // Machine rooms are long-lived and found by id alone; only the
+        // account that created one may ever join it.
+        const owner = await store.roomOwner(roomId);
+        if (owner !== null && owner !== login) {
+          socket.close(4401, "unauthorized");
+          return;
+        }
+        await store.touchRoom(roomId);
 
         subscriber = new Redis(redisUrl);
         publisher = new Redis(redisUrl);

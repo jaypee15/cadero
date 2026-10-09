@@ -293,3 +293,37 @@ describe("close-code contract", () => {
     await app.close();
   });
 });
+
+describe("machine room ownership", () => {
+  it("refuses another account on a machine room and admits the owner", async () => {
+    const logins: Record<string, string> = { owner: "octocat", intruder: "mallory" };
+    const app = createServer({
+      redisUrl,
+      verifyUser: async (token) => {
+        const login = logins[token];
+        if (!login) throw new Error("unauthorized");
+        return login;
+      },
+    });
+    await app.listen({ port: 0 });
+    const port = (app.server.address() as { port: number }).port;
+    const store = createRoomStore(redisUrl);
+    const roomId = await store.createMachineRoom("octocat");
+    store.disconnect();
+    const url = (token: string) => `ws://127.0.0.1:${port}/v1/stream?room_id=${roomId}&token=${token}`;
+
+    const intruder = new WebSocket(url("intruder"));
+    const code = await new Promise<number>((resolve) => intruder.on("close", (c) => resolve(c)));
+    expect(code).toBe(4401);
+
+    const owner = new WebSocket(url("owner"));
+    await new Promise<void>((resolve, reject) => owner.once("open", () => resolve()).once("error", reject));
+    const closedEarly = await new Promise<boolean>((resolve) => {
+      owner.once("close", () => resolve(true));
+      setTimeout(() => resolve(false), 300);
+    });
+    expect(closedEarly).toBe(false);
+    owner.close();
+    await app.close();
+  });
+});
