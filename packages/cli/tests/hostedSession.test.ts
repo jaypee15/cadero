@@ -98,4 +98,37 @@ describe("HostedSession", () => {
     await second.until((c) => c.output().includes("winch"));
     session.kill();
   });
+
+  it("drops a client whose send throws without affecting the others or the exit path", async () => {
+    const codes: number[] = [];
+    const session = bashSession('printf "hello\\n"; sleep 0.5; exit 3', (code) => codes.push(code));
+    session.start();
+    const bad: HostedClient = {
+      send() {
+        throw new Error("EPIPE");
+      },
+    };
+    const good = new RecordingClient();
+    try {
+      session.attach(bad, 80, 24);
+      expect(session.info().attachedClients).toBe(0); // throwing on attach is never registered
+      // Registered while healthy, then starts failing, as a socket closing mid-session would.
+      let broken = false;
+      const flaky: HostedClient = {
+        send() {
+          if (broken) throw new Error("EPIPE");
+        },
+      };
+      session.attach(flaky, 80, 24);
+      session.attach(good, 80, 24);
+      broken = true;
+      await good.until((c) => c.output().includes("hello"));
+      expect(session.info().attachedClients).toBe(1);
+      await good.until((c) => c.messages.some((m) => m.t === "exit"));
+      expect(good.messages.find((m) => m.t === "exit")).toEqual({ t: "exit", code: 3 });
+      expect(codes).toEqual([3]);
+    } finally {
+      session.kill();
+    }
+  });
 });

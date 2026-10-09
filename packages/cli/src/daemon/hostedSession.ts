@@ -69,12 +69,12 @@ export class HostedSession {
     });
     this.pty.onData((chunk) => {
       this.scrollback = (this.scrollback + chunk).slice(-HostedSession.SCROLLBACK_LIMIT);
-      for (const client of this.clients) client.send({ t: "output", data: chunk });
+      for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
       this.exited = true;
-      for (const client of this.clients) client.send({ t: "exit", code });
+      for (const client of [...this.clients]) this.deliver(client, { t: "exit", code });
       this.clients.clear();
       this.pty = undefined;
       this.opts.onExit?.(code);
@@ -82,8 +82,8 @@ export class HostedSession {
   }
 
   attach(client: HostedClient, cols: number, rows: number): void {
+    if (!this.deliver(client, { t: "attached", id: this.id, replay: this.scrollback })) return;
     this.clients.add(client);
-    client.send({ t: "attached", id: this.id, replay: this.scrollback });
     if (cols === this.cols && rows === this.rows) {
       // Same size means no SIGWINCH, so a full-screen TUI would not redraw
       // for the new terminal. Wiggle the height to force one.
@@ -92,6 +92,20 @@ export class HostedSession {
       return;
     }
     this.resize(cols, rows);
+  }
+
+  /**
+   * A client whose socket died must not break delivery to the others or throw
+   * out of the node-pty callback (which would kill the daemon and every agent).
+   */
+  private deliver(client: HostedClient, msg: DaemonMessage): boolean {
+    try {
+      client.send(msg);
+      return true;
+    } catch {
+      this.clients.delete(client);
+      return false;
+    }
   }
 
   detach(client: HostedClient): void {
