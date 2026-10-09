@@ -171,9 +171,9 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     }
   }
 
-  function handleEvent(roomId: string, event: WireEvent): void {
-    const rt = runtimes.get(roomId);
-    if (!rt) return;
+  function handleEvent(rt: MachineRuntime, event: WireEvent): void {
+    const roomId = rt.stored.roomId;
+    if (runtimes.get(roomId) !== rt) return;
     switch (event.event) {
       case "MACHINE_STATE":
         applyState(rt, event.payload.sessions, event.payload.machine.label);
@@ -202,35 +202,42 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     const roomId = rt.stored.roomId;
     rt.phase = "connecting";
     rt.reason = undefined;
-    rt.socket = socketFactory({
+    const sessionKey = await importSessionKey(rt.stored.key);
+    // removeMachine / a re-add may have replaced this runtime while the key
+    // was importing; its socket must never exist (nothing would close it).
+    if (runtimes.get(roomId) !== rt) return;
+    // Callbacks act only for the runtime that owns this socket (identity, not
+    // a roomId lookup), so a superseded socket can never touch its successor.
+    const current = (): MachineRuntime | undefined => (runtimes.get(roomId) === rt ? rt : undefined);
+    const socket = socketFactory({
       relayUrl: rt.stored.relayUrl,
       roomId,
       token,
-      sessionKey: await importSessionKey(rt.stored.key),
-      onEvent: (event) => handleEvent(roomId, event),
+      sessionKey,
+      onEvent: (event) => handleEvent(rt, event),
       onGap: () => {
-        const current = runtimes.get(roomId);
-        if (!current) return;
-        requestState(current);
-        resyncActive(current);
+        const live = current();
+        if (!live) return;
+        requestState(live);
+        resyncActive(live);
       },
       onClosed: () => {
-        const current = runtimes.get(roomId);
-        if (!current) return;
-        current.phase = "rejected";
-        current.reason = REJECTED_REASON;
+        const live = current();
+        if (!live) return;
+        live.phase = "rejected";
+        live.reason = REJECTED_REASON;
         commit();
       },
       onFatal: () => {
-        const current = runtimes.get(roomId);
-        if (!current) return;
-        current.phase = "rejected";
-        current.reason = KEY_REASON;
+        const live = current();
+        if (!live) return;
+        live.phase = "rejected";
+        live.reason = KEY_REASON;
         commit();
       },
     });
+    rt.socket = socket;
     commit();
-    const socket = rt.socket;
     try {
       await socket.connect();
     } catch {
@@ -244,6 +251,10 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       setTimeout(() => {
         if (runtimes.get(roomId) === rt && rt.socket === socket) void connect(rt, token).catch(() => undefined);
       }, reconnectMs);
+      return;
+    }
+    if (runtimes.get(roomId) !== rt) {
+      await socket.close().catch(() => undefined);
       return;
     }
     requestState(rt);
@@ -271,8 +282,9 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       const existing = runtimes.get(parsed.room);
       if (existing) {
         // Re-scanning the same machine (e.g. after --rotate kept the room): refresh key/label.
-        await existing.socket?.close();
+        if (existing.offlineTimer) clearTimeout(existing.offlineTimer);
         runtimes.delete(parsed.room);
+        await existing.socket?.close();
       }
       const rt: MachineRuntime = {
         stored: {

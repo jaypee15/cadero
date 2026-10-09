@@ -260,6 +260,58 @@ describe("createMachineStore (real relay, machine room)", () => {
     await until(() => machine(store, env.roomId).phase === "online", "online");
   });
 
+  // Wraps the real socket so a test can count sockets that were never closed.
+  function trackingFactory() {
+    const real = realFactory();
+    const sockets: Array<{ closed: boolean }> = [];
+    const factory = (opts: MobileSocketOptions): SocketLike => {
+      const inner = real(opts);
+      const record = { closed: false };
+      sockets.push(record);
+      return {
+        connect: () => inner.connect(),
+        send: (event) => inner.send(event),
+        close: () => {
+          record.closed = true;
+          return inner.close();
+        },
+      };
+    };
+    return { factory, openCount: () => sockets.filter((s) => !s.closed).length };
+  }
+
+  it("re-adding a machine while its first connect is in flight leaves exactly one live socket", async () => {
+    const env = await setup();
+    const tracked = trackingFactory();
+    const store = createMachineStore({ socketFactory: tracked.factory, storage: env.storage, offlineAfterMs: 300 });
+    cleanups.push(() => store.removeMachine(env.roomId));
+    await env.peer.connect();
+    await Promise.all([store.addMachine(env.pairing, "token"), store.addMachine(env.pairing, "token")]);
+    await until(() => env.peer.sent("MACHINE_STATE_REQUEST").length > 0, "state request");
+    await env.peer.send(stateEvent([SESSION]));
+    await until(() => machine(store, env.roomId).phase === "online", "online");
+    expect(tracked.openCount()).toBe(1);
+
+    // A single live socket means output is applied once, not once per socket.
+    store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.peer.send(termData(SESSION, "once"));
+    await until(() => machine(store, env.roomId).sessions[0]!.terminal.includes("once"), "terminal data");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(machine(store, env.roomId).sessions[0]!.terminal).toBe("once");
+  });
+
+  it("removing a machine while its first connect is in flight leaves no socket behind", async () => {
+    const env = await setup();
+    const tracked = trackingFactory();
+    const store = createMachineStore({ socketFactory: tracked.factory, storage: env.storage, offlineAfterMs: 300 });
+    const adding = store.addMachine(env.pairing, "token");
+    const removing = store.removeMachine(env.roomId);
+    await Promise.all([adding, removing]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(tracked.openCount()).toBe(0);
+    expect(store.getSnapshot().machines).toEqual([]);
+  });
+
   it("a machine room the relay refuses is marked rejected", async () => {
     const env = await setup();
     await env.store.addMachine(env.pairing, "intruder");
