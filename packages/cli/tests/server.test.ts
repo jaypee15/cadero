@@ -1,0 +1,178 @@
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { encodeMessage, LineDecoder, type ClientMessage, type DaemonMessage } from "../src/daemon/ipc.js";
+import { daemonPaths, type DaemonPaths } from "../src/daemon/paths.js";
+import { DaemonAlreadyRunningError, DaemonServer } from "../src/daemon/server.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+function tempPaths(): DaemonPaths {
+  const dir = mkdtempSync(join(tmpdir(), "cd-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return daemonPaths(dir);
+}
+
+async function startServer(paths: DaemonPaths, extra: Partial<ConstructorParameters<typeof DaemonServer>[0]> = {}) {
+  let n = 0;
+  const server = new DaemonServer({ paths, version: "9.9.9", newId: () => `s_${++n}`, ...extra });
+  await server.listen();
+  cleanups.push(() => server.close());
+  return server;
+}
+
+class TestClient {
+  messages: DaemonMessage[] = [];
+  private constructor(private readonly socket: Socket) {
+    const decoder = new LineDecoder();
+    socket.on("data", (chunk) => {
+      for (const raw of decoder.push(chunk)) this.messages.push(raw as DaemonMessage);
+    });
+  }
+  static async open(paths: DaemonPaths): Promise<TestClient> {
+    const socket = connect(paths.socket);
+    await new Promise<void>((resolve, reject) => socket.once("connect", resolve).once("error", reject));
+    const client = new TestClient(socket);
+    cleanups.push(() => client.close());
+    return client;
+  }
+  send(msg: ClientMessage | Record<string, unknown>): void {
+    this.socket.write(encodeMessage(msg as ClientMessage));
+  }
+  output(): string {
+    return this.messages.map((m) => (m.t === "output" ? m.data : m.t === "attached" ? m.replay : "")).join("");
+  }
+  async until(predicate: (c: TestClient) => boolean, timeoutMs = 5000): Promise<void> {
+    const start = Date.now();
+    while (!predicate(this)) {
+      if (Date.now() - start > timeoutMs) throw new Error(`timeout; got ${JSON.stringify(this.messages)}`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  close(): void {
+    this.socket.destroy();
+  }
+}
+
+const bashCreate = (script: string): ClientMessage => ({
+  t: "create",
+  agent: "claude",
+  command: "/bin/bash",
+  args: ["-c", script],
+  cwd: process.cwd(),
+  env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  cols: 80,
+  rows: 24,
+});
+
+describe("DaemonServer", () => {
+  it("answers hello with version, protocol and pid; socket is private", async () => {
+    const paths = tempPaths();
+    await startServer(paths);
+    expect(statSync(paths.socket).mode & 0o777).toBe(0o600);
+    expect(statSync(paths.dir).mode & 0o777).toBe(0o700);
+    const client = await TestClient.open(paths);
+    client.send({ t: "hello", version: "9.9.9", protocol: 1 });
+    await client.until((c) => c.messages.length > 0);
+    expect(client.messages[0]).toEqual({ t: "hello", version: "9.9.9", protocol: 1, pid: process.pid });
+  });
+
+  it("creates a session, streams output, and keeps it alive after the creator disconnects", async () => {
+    const paths = tempPaths();
+    const server = await startServer(paths);
+    const creator = await TestClient.open(paths);
+    creator.send(bashCreate('printf "ready\\n"; read l; printf "got=[%s]\\n" "$l"; sleep 5'));
+    await creator.until((c) => c.output().includes("ready"));
+    expect(creator.messages[0]).toMatchObject({ t: "attached", id: "s_1" });
+    creator.close(); // terminal window closed
+
+    const lister = await TestClient.open(paths);
+    lister.send({ t: "list" });
+    await lister.until((c) => c.messages.some((m) => m.t === "sessions"));
+    const listing = lister.messages.find((m) => m.t === "sessions");
+    expect(listing).toMatchObject({ sessions: [{ id: "s_1", agent: "claude", attachedClients: 0 }] });
+
+    const back = await TestClient.open(paths);
+    back.send({ t: "attach", id: "s_1", cols: 100, rows: 30 });
+    await back.until((c) => c.output().includes("ready")); // replayed
+    back.send({ t: "input", data: "again\r" });
+    await back.until((c) => c.output().includes("got=[again]"));
+    expect(server.sessionCount()).toBe(1);
+  });
+
+  it("removes a session when the agent exits", async () => {
+    const paths = tempPaths();
+    const server = await startServer(paths);
+    const client = await TestClient.open(paths);
+    client.send(bashCreate("exit 3"));
+    await client.until((c) => c.messages.some((m) => m.t === "exit"));
+    expect(client.messages.find((m) => m.t === "exit")).toEqual({ t: "exit", code: 3 });
+    expect(server.sessionCount()).toBe(0);
+  });
+
+  it("returns errors for unknown sessions, bad agents and garbage, without dropping the connection", async () => {
+    const paths = tempPaths();
+    await startServer(paths);
+    const client = await TestClient.open(paths);
+    client.send({ t: "attach", id: "s_nope", cols: 80, rows: 24 });
+    client.send({ t: "exec", command: "rm -rf /" });
+    client.send({ ...bashCreate("true"), command: "/definitely/not/here" });
+    client.send({ t: "list" });
+    await client.until((c) => c.messages.some((m) => m.t === "sessions"));
+    const errors = client.messages.filter((m) => m.t === "error");
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toEqual({ t: "error", message: "no live session s_nope" });
+  });
+
+  it("starts cleanly over a stale socket and lock left by a crashed daemon", async () => {
+    const paths = tempPaths();
+    writeFileSync(paths.socket, ""); // stale socket path
+    writeFileSync(paths.lock, "999999"); // pid that is not running
+    await startServer(paths);
+    const client = await TestClient.open(paths);
+    client.send({ t: "list" });
+    await client.until((c) => c.messages.some((m) => m.t === "sessions"));
+  });
+
+  it("refuses to start a second daemon on the same dir", async () => {
+    const paths = tempPaths();
+    await startServer(paths);
+    const second = new DaemonServer({ paths, version: "9.9.9" });
+    await expect(second.listen()).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
+  });
+
+  it("only one of two daemons racing to start wins", async () => {
+    const paths = tempPaths();
+    const a = new DaemonServer({ paths, version: "9.9.9" });
+    const b = new DaemonServer({ paths, version: "9.9.9" });
+    const results = await Promise.allSettled([a.listen(), b.listen()]);
+    cleanups.push(() => a.close(), () => b.close());
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: expect.any(DaemonAlreadyRunningError) });
+  });
+
+  it("asks to restart on a version mismatch only when no sessions are live", async () => {
+    const paths = tempPaths();
+    let mismatches = 0;
+    await startServer(paths, { onVersionMismatch: () => mismatches++ });
+    const holder = await TestClient.open(paths);
+    holder.send(bashCreate("sleep 5"));
+    await holder.until((c) => c.messages.some((m) => m.t === "attached"));
+    const newer = await TestClient.open(paths);
+    newer.send({ t: "hello", version: "10.0.0", protocol: 1 });
+    await newer.until((c) => c.messages.length > 0);
+    expect(mismatches).toBe(0);
+
+    const paths2 = tempPaths();
+    await startServer(paths2, { onVersionMismatch: () => mismatches++ });
+    const lone = await TestClient.open(paths2);
+    lone.send({ t: "hello", version: "10.0.0", protocol: 1 });
+    await lone.until((c) => c.messages.length > 0);
+    expect(mismatches).toBe(1);
+  });
+});
