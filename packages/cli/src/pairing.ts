@@ -36,13 +36,24 @@ export async function pairSession(
   const roomId = body.room_id;
   const sessionKey = await generateSessionKey();
   const raw = await exportSessionKey(sessionKey);
-  // Compact payload form — a shorter string means a smaller QR matrix.
+  const qrPayload = buildPairingPayload({ relayUrl, roomId, key: raw, label });
+  return { roomId, sessionKey, qrPayload };
+}
+
+/** Compact payload: a shorter string means a smaller QR matrix. */
+export function buildPairingPayload(opts: {
+  relayUrl: string;
+  roomId: string;
+  key: string;
+  label?: string;
+  kind?: "machine";
+}): string {
   // https relays emit a bare host (the parser assumes the scheme); explicit
   // schemes (e.g. http://localhost:8787 in dev) are carried in full.
-  const relayField = relayUrl.startsWith("https://") ? relayUrl.slice("https://".length) : relayUrl;
-  const labelField = label !== undefined ? `&l=${encodeURIComponent(label)}` : "";
-  const qrPayload = `cadero://p?r=${encodeURIComponent(relayField)}&m=${roomId}&k=${raw}${labelField}`;
-  return { roomId, sessionKey, qrPayload };
+  const relayField = opts.relayUrl.startsWith("https://") ? opts.relayUrl.slice("https://".length) : opts.relayUrl;
+  const labelField = opts.label !== undefined ? `&l=${encodeURIComponent(opts.label)}` : "";
+  const kindField = opts.kind === "machine" ? "&t=m" : "";
+  return `cadero://p?r=${encodeURIComponent(relayField)}&m=${opts.roomId}&k=${opts.key}${labelField}${kindField}`;
 }
 
 export { parsePairingPayload, type ParsedPairing } from "@cadero/protocol";

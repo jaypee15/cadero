@@ -190,4 +190,41 @@ describe("runCli", () => {
     expect(code).toBe(1);
     expect(errors).toEqual(["cadero: no daemon running"]);
   });
+
+  it("pair requires a login", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    const errors: string[] = [];
+    expect(await runCli(["pair"], { caderoDir: dir, stderr: (l) => errors.push(l), connect: async () => null })).toBe(1);
+    expect(errors).toEqual(["not logged in; run: cadero login"]);
+  });
+
+  it("pair creates the machine once, reuses it, and rotates on request", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    let rooms = 0;
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ room_id: `mach_${String(++rooms).padStart(16, "0")}` }), { status: 200 })) as typeof fetch;
+    const run = async (args: string[]) => {
+      const lines: string[] = [];
+      const code = await runCli(args, {
+        caderoDir: dir,
+        env: {},
+        fetchImpl,
+        isTTY: true,
+        stdout: (l) => lines.push(l),
+        connect: async () => null,
+      });
+      return { code, text: lines.join("\n") };
+    };
+    const first = await run(["pair", "--name", "Desk"]);
+    expect(first.code).toBe(0);
+    expect(first.text).toContain("t=m");
+    expect(first.text).toContain("mach_0000000000000001");
+    const again = await run(["pair"]);
+    expect(again.text).toContain("mach_0000000000000001"); // same machine, another phone
+    expect(rooms).toBe(1);
+    const rotated = await run(["pair", "--rotate"]);
+    expect(rotated.text).toContain("mach_0000000000000002");
+    expect(rotated.text).toContain("Phones paired before must scan this new code");
+  });
 });

@@ -5,7 +5,11 @@ import { basename } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadCredentials, saveCredentials, CADERO_DIR_DEFAULT } from "./credentials.js";
 import { pollForAccessToken, requestDeviceCode } from "./ghDevice.js";
+import { importSessionKey } from "@cadero/protocol";
 import { pairSession } from "./pairing.js";
+import { printPairingQr } from "./pairingQr.js";
+import { MachineBridge } from "./daemon/machineBridge.js";
+import { createMachine, defaultMachineLabel, loadMachine, machinePairingPayload, saveMachine } from "./machine.js";
 import { CaderoSocket } from "./socket.js";
 import { AgentSession, INTERCEPT_TIMEOUT_MS } from "./session.js";
 import { loadConfig } from "./config.js";
@@ -44,6 +48,10 @@ Usage:
   cadero login                          Authenticate with GitHub
   cadero start [options]                Pair a session and start the agent
     --agent <claude|opencode|codex>          Agent binary to spawn (default: claude)
+    --relay-url <url>                        Relay base URL (default: https://cadero.dev; or set CADERO_RELAY_URL)
+  cadero pair [options]                 Pair your phone with this machine (once; shows every daemon session)
+    --name <label>                           Machine name shown on the phone (default: hostname)
+    --rotate                                 New machine key and room; phones must pair again
     --relay-url <url>                        Relay base URL (default: https://cadero.dev; or set CADERO_RELAY_URL)
   cadero claude|codex|opencode [args…]  Run the agent through the Cadero daemon (args passed through)
   cadero attach [id]                    Reattach this terminal to a running session
@@ -127,13 +135,89 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     }
   }
 
+  if (command === "pair") {
+    const creds = await loadCredentials(caderoDir);
+    if (!creds) {
+      err("not logged in; run: cadero login");
+      return 1;
+    }
+    let rotate = false;
+    let name: string | undefined;
+    let relayOverride: string | undefined;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === "--rotate") rotate = true;
+      else if (rest[i] === "--name") name = rest[++i];
+      else if (rest[i] === "--relay-url") relayOverride = rest[++i];
+    }
+    const relayUrl = relayOverride ?? env.CADERO_RELAY_URL ?? DEFAULT_RELAY_URL;
+    let machine = await loadMachine(caderoDir);
+    const rotated = machine !== null && rotate;
+    if (!machine || rotate || (relayOverride !== undefined && relayOverride !== machine.relayUrl)) {
+      machine = await createMachine({
+        relayUrl,
+        token: creds.githubToken,
+        label: name ?? machine?.label ?? defaultMachineLabel(),
+        fetchImpl,
+      });
+      await saveMachine(caderoDir, machine);
+    } else if (name !== undefined && name !== machine.label) {
+      machine = { ...machine, label: name.slice(0, 64) };
+      await saveMachine(caderoDir, machine);
+    }
+    await printPairingQr(out, machinePairingPayload(machine), opts.isTTY ?? process.stdout.isTTY ?? false);
+    out(`Scan with the Cadero app to add "${machine.label}". Relay: ${machine.relayUrl}`);
+    if (rotated) out("Phones paired before must scan this new code.");
+    // Bring the daemon up (or tell the running one) so the phone sees this
+    // machine right away. Failure is fine: the next `cadero claude` starts it.
+    const connect =
+      opts.connect ??
+      (() => ensureDaemon({ paths, spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env) }));
+    const conn = await connect().catch(() => null);
+    if (conn) {
+      await conn.request({ t: "machine-changed" }, "ok").catch(() => undefined);
+      conn.close();
+    }
+    return 0;
+  }
+
   if (command === "daemon") {
+    const log = (line: string) => out(`[${new Date().toISOString()}] ${line}`);
+    let bridge: MachineBridge | undefined;
+    // Phone access is optional: without a paired machine or a login the
+    // daemon runs local-only, and relay trouble never touches local sessions.
+    const startBridge = async (): Promise<void> => {
+      const previous = bridge;
+      bridge = undefined;
+      await previous?.stop();
+      const machine = await loadMachine(caderoDir);
+      const creds = await loadCredentials(caderoDir);
+      if (!machine || !creds) {
+        log("phone access off — run `cadero pair` to pair this machine");
+        return;
+      }
+      const socket = new CaderoSocket({
+        relayUrl: machine.relayUrl,
+        roomId: machine.roomId,
+        token: creds.githubToken,
+        sessionKey: await importSessionKey(machine.key),
+        sessionId: "machine",
+        onOpen: () => bridge?.sendState(),
+        onClose: (code, reason) => log(`relay refused the machine room (${code} ${reason}) — run \`cadero pair\``),
+        onFatal: () => log("a phone used the wrong key — run `cadero pair --rotate` if this persists"),
+      });
+      const next = new MachineBridge({ label: machine.label, source: server, socket, log });
+      bridge = next;
+      void next.start();
+      log(`phone access on: "${machine.label}" via ${machine.relayUrl}`);
+    };
     const server = new DaemonServer({
       paths,
       version: CADERO_VERSION,
-      log: (line) => out(`[${new Date().toISOString()}] ${line}`),
+      log,
       // Exit so the next launcher starts the upgraded daemon.
       onVersionMismatch: () => void server.close().then(() => process.exit(0)),
+      onChange: (change) => bridge?.handleChange(change),
+      onMachineChanged: () => void startBridge().catch((e) => log(String(e))),
     });
     try {
       await server.listen();
@@ -146,10 +230,16 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     }
     // A stray throw (e.g. from a node-pty callback) must never take the daemon, and every agent it hosts, down.
     process.on("uncaughtException", (error) => {
-      out(`[${new Date().toISOString()}] uncaught exception (continuing): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      log(`uncaught exception (continuing): ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
     });
     out(`cadero daemon ${CADERO_VERSION} listening on ${paths.socket}`);
-    const shutdown = () => void server.close().then(() => process.exit(0));
+    void startBridge().catch((e) => log(String(e)));
+    const shutdown = () =>
+      void (async () => {
+        await bridge?.stop();
+        await server.close();
+        process.exit(0);
+      })();
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
     process.on("SIGHUP", () => undefined); // detached: ignore terminal hangups
@@ -211,20 +301,7 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       fetchImpl,
       `${agent} · ${basename(cwd)}`,
     );
-    const qr = await import("qrcode");
-    out(
-      await qr.toString(qrPayload, {
-        type: "terminal",
-        small: true,
-        errorCorrectionLevel: "low",
-      }),
-    );
-    // Zero-knowledge: the raw session key stays on the visible terminal
-    // (manual fallback for a failed scan). Never expose it to redirects,
-    // so only print it when stdout is an interactive TTY.
-    if (opts.isTTY ?? process.stdout.isTTY) {
-      out(qrPayload);
-    }
+    await printPairingQr(out, qrPayload, opts.isTTY ?? process.stdout.isTTY ?? false);
     out(`Scan with your phone (PWA). Relay: ${relayUrl}  Room: ${roomId}`);
 
     const sessionId = `sess_${randomBytes(8).toString("hex")}`;

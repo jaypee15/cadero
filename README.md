@@ -60,7 +60,17 @@ Cadero daemon — any arguments are passed straight through
 use. Closing the terminal window detaches instead of killing the agent:
 `cadero sessions` lists what is running and `cadero attach [id]` brings it
 back. If the daemon cannot start, the agent simply runs as it normally
-would. Phone access to daemon sessions arrives with machine pairing.
+would.
+
+## Phone access for every session
+
+Run `cadero pair` once on each computer and scan the QR with the Cadero app.
+The phone then lists that machine and every agent its daemon is running
+(`cadero claude`, `cadero codex`, `cadero opencode`) — tap one to watch it
+live and send prompts. Run `cadero pair` again to add another phone, and
+`cadero pair --rotate` to revoke every phone (they must scan the new code).
+Approvals from the phone for daemon sessions arrive in a later release;
+`cadero start` keeps working as before in the meantime.
 
 ## Configuration
 
