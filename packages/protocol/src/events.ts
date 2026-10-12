@@ -6,6 +6,9 @@ const metaSchema = z.object({
   timestamp: z.number().int().nonnegative().optional(),
 });
 
+const AgentEnum = z.enum(["claude", "opencode", "codex"]);
+const approvalId = z.string().min(1).max(64);
+
 export const TerminalDataSchema = z.object({
   event: z.literal("TERMINAL_DATA"),
   meta: metaSchema,
@@ -73,13 +76,47 @@ export const TerminalCatchupRequestSchema = z.object({
 
 // A machine room multiplexes every daemon session; the phone learns which
 // sessions exist (and which have a desk terminal attached) from this list.
+// The daemon saw an agent's permission dialog on screen; the phone shows a card.
+export const ApprovalPendingSchema = z.object({
+  event: z.literal("APPROVAL_PENDING"),
+  meta: metaSchema,
+  payload: z.object({
+    approval_id: approvalId,
+    agent: AgentEnum,
+    command: z.string().max(500),
+    prompt: z.string().max(500),
+  }),
+});
+
+export const ApprovalClearedSchema = z.object({
+  event: z.literal("APPROVAL_CLEARED"),
+  meta: metaSchema,
+  payload: z.object({
+    approval_id: approvalId,
+    outcome: z.enum(["approved", "denied", "desk", "ended"]),
+  }),
+});
+
+// The only phone input that touches a dialog: approve or deny THE pending one.
+export const AnswerApprovalSchema = z.object({
+  event: z.literal("ANSWER_APPROVAL"),
+  meta: metaSchema,
+  payload: z.object({
+    approval_id: approvalId,
+    decision: z.enum(["APPROVE", "DENY"]),
+  }),
+});
+
 export const MachineSessionSchema = z.object({
   id: z.string().min(1),
-  agent: z.enum(["claude", "opencode", "codex"]),
+  agent: AgentEnum,
   cwd: z.string(),
   title: z.string(),
   started_at: z.number().int().nonnegative(),
   desk_attached: z.boolean(),
+  pending_approval: z
+    .object({ approval_id: approvalId, agent: AgentEnum, command: z.string().max(500) })
+    .optional(),
 });
 
 export const MachineStateSchema = z.object({
@@ -110,9 +147,15 @@ export const WireEventSchema = z.discriminatedUnion("event", [
   TerminalCatchupRequestSchema,
   MachineStateSchema,
   MachineStateRequestSchema,
+  ApprovalPendingSchema,
+  ApprovalClearedSchema,
+  AnswerApprovalSchema,
 ]);
 
 export type TerminalData = z.infer<typeof TerminalDataSchema>;
+export type ApprovalPending = z.infer<typeof ApprovalPendingSchema>;
+export type ApprovalCleared = z.infer<typeof ApprovalClearedSchema>;
+export type AnswerApproval = z.infer<typeof AnswerApprovalSchema>;
 export type InterceptRequired = z.infer<typeof InterceptRequiredSchema>;
 export type ResolveIntercept = z.infer<typeof ResolveInterceptSchema>;
 export type ExecuteAgentPrompt = z.infer<typeof ExecuteAgentPromptSchema>;

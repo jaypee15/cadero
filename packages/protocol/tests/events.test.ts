@@ -110,3 +110,33 @@ describe("machine events", () => {
     ).toBe(false);
   });
 });
+
+describe("approval events", () => {
+  const meta = { session_id: "s_ab12cd" };
+  it("accepts pending, cleared and answer", () => {
+    for (const event of [
+      { event: "APPROVAL_PENDING", meta, payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?" } },
+      { event: "APPROVAL_CLEARED", meta, payload: { approval_id: "a_1", outcome: "desk" } },
+      { event: "ANSWER_APPROVAL", meta, payload: { approval_id: "a_1", decision: "DENY" } },
+    ]) {
+      expect(WireEventSchema.safeParse(event).success).toBe(true);
+    }
+  });
+
+  it("rejects unknown outcomes and decisions", () => {
+    expect(WireEventSchema.safeParse({ event: "APPROVAL_CLEARED", meta, payload: { approval_id: "a", outcome: "maybe" } }).success).toBe(false);
+    expect(WireEventSchema.safeParse({ event: "ANSWER_APPROVAL", meta, payload: { approval_id: "a", decision: "ALWAYS" } }).success).toBe(false);
+  });
+
+  it("machine sessions may carry a pending approval", () => {
+    const parsed = WireEventSchema.safeParse({
+      event: "MACHINE_STATE",
+      meta: { session_id: "machine" },
+      payload: {
+        machine: { label: "M" },
+        sessions: [{ id: "s_1", agent: "codex", cwd: "/", title: "/", started_at: 1, desk_attached: false, pending_approval: { approval_id: "a_1", agent: "codex", command: "ls" } }],
+      },
+    });
+    expect(parsed.success).toBe(true);
+  });
+});
