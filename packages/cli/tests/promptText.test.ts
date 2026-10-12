@@ -13,4 +13,8 @@ describe("sanitizePrompt", () => {
   it("removes escape sequences and other control bytes", () => {
     expect(sanitizePrompt("a\u001b[Bb\u0003c\u0004d\u007fe\u0000f")).toBe("a[Bbcdef");
   });
+
+  it("removes C1 controls such as the 8-bit CSI", () => {
+    expect(sanitizePrompt("a\u009b31mb\u0085c")).toBe("a31mbc");
+  });
 });

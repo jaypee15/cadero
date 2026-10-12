@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -78,6 +78,23 @@ describe("machine identity", () => {
     expect(label.length).toBeGreaterThan(0);
     expect(label.length).toBeLessThanOrEqual(64);
     expect(label.endsWith(".local")).toBe(false);
+  });
+
+  it("concurrent saves each complete, leave one whole record and no temp files", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cm-"));
+    const caderoDir = join(dir, "cadero");
+    await Promise.all([saveMachine(caderoDir, { ...record, label: "One" }), saveMachine(caderoDir, { ...record, label: "Two" })]);
+    expect(["One", "Two"]).toContain((await loadMachine(caderoDir))?.label);
+    expect(readdirSync(caderoDir).filter((f) => f !== "machine.json")).toEqual([]);
+  });
+
+  it("a failing save rejects and leaves no temp file with the key", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cm-"));
+    const caderoDir = join(dir, "cadero");
+    // A directory named machine.json makes the final rename fail.
+    mkdirSync(join(caderoDir, "machine.json"), { recursive: true });
+    await expect(saveMachine(caderoDir, record)).rejects.toThrow();
+    expect(readdirSync(caderoDir)).toEqual(["machine.json"]);
   });
 
   it("saves atomically: no temp file is left behind and an existing file is replaced whole", async () => {

@@ -1,4 +1,5 @@
-import { chmodSync, renameSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, renameSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -35,10 +36,16 @@ export async function saveMachine(caderoDir: string, record: MachineRecord): Pro
   const file = join(caderoDir, MACHINE_FILE);
   // Write a private temp file and rename it over the old one: readers never
   // see a half-written key, and the key is never in a world-readable file.
-  const temp = `${file}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, file);
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+  } catch (error) {
+    // A failed save must not leave the key behind in a stray temp file.
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 export async function createMachine(opts: {
