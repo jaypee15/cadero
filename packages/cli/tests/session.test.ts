@@ -108,7 +108,9 @@ describe("AgentSession", () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
     const agent = stubAgent(
       dir,
-      'printf "npm test\\nDo you want to proceed? [y/N]"; read -n 1; printf " done"',
+      // A safe-listed command is auto-approved only from Claude's exact
+      // one-command-line dialog, never from a loosely extracted command.
+      'printf "Bash command\\n\\n  npm test\\n  Run the tests\\n\\nDo you want to proceed?\\n> 1. Yes\\n  2. No\\n"; read -n 1; printf " done"',
     );
     const socket = new FakeSocket();
     const session = new AgentSession({

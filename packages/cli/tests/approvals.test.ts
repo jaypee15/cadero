@@ -44,13 +44,13 @@ describe("ApprovalWatcher", () => {
     h.watcher.observe(CLAUDE_DIALOG);
     expect(h.watcher.answer("a_1", "APPROVE")).toBe(true);
     await new Promise((r) => setTimeout(r, 0));
-    expect(h.written).toEqual(["\r"]);
+    expect(h.written).toEqual(["1"]);
     expect(h.cleared).toEqual([["a_1", "approved"]]);
     h.tick(2000);
     h.watcher.observe(CLAUDE_DIALOG);
     expect(h.watcher.answer("a_2", "DENY")).toBe(true);
     await new Promise((r) => setTimeout(r, 0));
-    expect(h.written).toEqual(["\r", "\u001b"]);
+    expect(h.written).toEqual(["1", "\u001b"]);
     expect(h.cleared.at(-1)).toEqual(["a_2", "denied"]);
   });
 
@@ -91,6 +91,79 @@ describe("ApprovalWatcher", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(h.pending).toEqual([]);
     expect(h.written).toEqual(["y"]);
+  });
+
+  describe("never auto-approves a command it could not pin to one line", () => {
+    const dialog = (body: string) => `Bash command\n\n${body}\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n`;
+
+    it("auto-approves an exact one-line Claude command", async () => {
+      const h = harness("claude", ["ls"]);
+      h.watcher.observe(dialog("  ls\n  List files"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(h.pending).toEqual([]);
+      expect(h.written).toEqual(["1"]);
+    });
+
+    it("raises a card for a multi-line command whose first line is safe", () => {
+      const h = harness("claude", ["ls"]);
+      h.watcher.observe(dialog("  ls\n  rm -rf ~/x\n  List files"));
+      expect(h.pending).toHaveLength(1);
+      expect(h.written).toEqual([]);
+    });
+
+    it("raises a card when a long gap leaves only a safe-looking description", () => {
+      const h = harness("claude", ["git status"]);
+      h.watcher.observe(dialog(`  rm -rf ~/x ${"z".repeat(600)}\n  git status`));
+      expect(h.pending).toHaveLength(1);
+      expect(h.written).toEqual([]);
+    });
+
+    it("raises a card when an earlier safe dialog is still in the window", () => {
+      const h = harness("codex", ["ls"]);
+      h.watcher.observe("Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed (y)\n");
+      h.tick(5000);
+      h.watcher.observe("Would you like to run the following command?\n\n  $ rm -rf ~/x &&\n    ls\n\n› 1. Yes, proceed (y)\n");
+      expect(h.written).toEqual(["y"]);
+      expect(h.pending).toHaveLength(1);
+      expect(h.pending[0]?.command).not.toBe("ls");
+    });
+
+    it("keeps the header of an ANSI-padded dialog longer than 800 characters", () => {
+      const h = harness("claude", ["ls"]);
+      const padded = "  rm -rf ~/x\n  ls\n".split("").join("\u001b[0m");
+      h.watcher.observe(dialog(padded));
+      expect(padded.length).toBeGreaterThan(20);
+      expect(h.pending).toHaveLength(1);
+      const wide = harness("claude");
+      wide.watcher.observe("Bash command\n" + "\u001b[0m".repeat(300) + "\n  ls\n  List files\n\nDo you want to proceed?\n❯ 1. Yes\n");
+      expect(wide.pending).toHaveLength(1);
+      expect(wide.pending[0]?.command).toBe("ls");
+    });
+  });
+
+  it("ignores prose that merely resembles a dialog", () => {
+    const h = harness("claude");
+    h.watcher.observe("Do you want to create a PR? Should I allow this?\n");
+    expect(h.pending).toEqual([]);
+  });
+
+  it("supersedes a pending card when a different dialog appears", () => {
+    const h = harness("claude");
+    h.watcher.observe(CLAUDE_DIALOG);
+    h.watcher.observe(CLAUDE_DIALOG.replace("touch spike.txt", "rm other.txt"));
+    expect(h.cleared).toEqual([["a_1", "ended"]]);
+    expect(h.watcher.current?.id).toBe("a_2");
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(false);
+    expect(h.written).toEqual([]);
+  });
+
+  it("raises a genuinely new dialog that arrives within the quiet period", () => {
+    const h = harness("claude");
+    h.watcher.observe(CLAUDE_DIALOG);
+    h.watcher.deskInput();
+    h.tick(100);
+    h.watcher.observe(CLAUDE_DIALOG.replace("touch spike.txt", "rm other.txt"));
+    expect(h.pending).toHaveLength(2);
   });
 
   it("clears with 'ended' when the agent exits", () => {

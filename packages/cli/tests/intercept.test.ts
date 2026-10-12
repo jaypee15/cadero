@@ -86,7 +86,49 @@ describe("isSafeCommand", () => {
 });
 
 it("detects Claude's file dialogs and Codex's command dialog with explicit approve keys", () => {
-  expect(findIntercept("claude", "Do you want to create a.txt?\n❯ 1. Yes\n")?.approveInput).toBe("\r");
+  expect(findIntercept("claude", "Do you want to create a.txt?\n❯ 1. Yes\n")?.approveInput).toBe("1");
   const codex = findIntercept("codex", "Would you like to run the following command?\n\n  $ ls -la\n\n› 1. Yes, proceed (y)\n");
   expect(codex).toMatchObject({ command: "ls -la", approveInput: "y" });
+});
+
+describe("exact (one-line) command detection", () => {
+  const bash = (body: string) => `Bash command\n\n${body}\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n`;
+
+  it("marks a one-command-line Bash dialog exact", () => {
+    const hit = findIntercept("claude", bash("  ls\n  List files"));
+    expect(hit).toMatchObject({ command: "ls", exact: true, approveInput: "1" });
+  });
+
+  it("does not mark a multi-line command exact", () => {
+    const hit = findIntercept("claude", bash("  ls\n  rm -rf ~/x\n  List files"));
+    expect(hit?.exact).toBeFalsy();
+  });
+
+  it("does not mark a dialog with a long gap exact, even if the description is safe-looking", () => {
+    const hit = findIntercept("claude", bash(`  ls\n${"  x".repeat(1)}\n${"y".repeat(450)}\n  git status`));
+    expect(hit?.exact).toBeFalsy();
+  });
+
+  it("is not fooled by an earlier printed dialog", () => {
+    const earlier = bash("  ls\n  List files");
+    const later = bash("  ls\n  rm -rf ~/x\n  List files");
+    expect(findIntercept("claude", earlier + later)?.exact).toBeFalsy();
+    const codexEarlier = "Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed (y)\n";
+    const codexLater = "Would you like to run the following command?\n\n  $ rm -rf ~/x &&\n    ls\n\n› 1. Yes, proceed (y)\n";
+    expect(findIntercept("codex", codexEarlier)?.exact).toBe(true);
+    expect(findIntercept("codex", codexEarlier + codexLater)?.exact).toBeFalsy();
+  });
+
+  it("does not mark the generic line-before fallback exact", () => {
+    expect(detectIntercept("claude", "git status\nDo you want to proceed? [y/N]")?.exact).toBeFalsy();
+  });
+});
+
+describe("dialogs need their option lines", () => {
+  it("ignores prose that merely resembles a dialog", () => {
+    expect(findIntercept("claude", "Do you want to create a PR?")).toBeNull();
+    expect(findIntercept("claude", "Should I allow this?\n")).toBeNull();
+    expect(findIntercept("claude", "Allow me to explain?\n")).toBeNull();
+    expect(findIntercept("codex", "Would you like to run the following command?")).toBeNull();
+  });
 });

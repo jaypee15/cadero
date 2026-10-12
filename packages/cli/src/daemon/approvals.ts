@@ -25,16 +25,24 @@ export interface ApprovalWatcherOptions {
   quietMs?: number;
 }
 
-/** Detection looks at the last ~800 characters: multi-line dialogs span several chunks. */
-const WINDOW_CHARS = 800;
+/**
+ * Detection looks at the last ~4000 raw characters: multi-line dialogs span
+ * several chunks and ANSI-heavy redraws are several times longer than their
+ * visible text.
+ */
+const WINDOW_CHARS = 4000;
 
 async function writeKeys(write: (data: string) => void, input: string): Promise<void> {
   // TUIs drop input that arrives in the same buffer as the redraw it causes,
   // so multi-key answers ("down|enter") are written with a gap.
   const parts = input.split("|");
-  for (const [index, part] of parts.entries()) {
-    write(part);
-    if (index < parts.length - 1) await new Promise((resolve) => setTimeout(resolve, 250));
+  try {
+    for (const [index, part] of parts.entries()) {
+      write(part);
+      if (index < parts.length - 1) await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  } catch {
+    // A closed PTY must not become an unhandled rejection.
   }
 }
 
@@ -46,7 +54,9 @@ async function writeKeys(write: (data: string) => void, input: string): Promise<
 export class ApprovalWatcher {
   private readonly opts: ApprovalWatcherOptions;
   private window = "";
-  private pending: (PendingApproval & { approveInput: string }) | undefined;
+  private pending: (PendingApproval & { approveInput: string; key: string }) | undefined;
+  // The dialog that last closed: its repaint within quietMs is not a new dialog.
+  private lastKey = "";
   private quietUntil = 0;
 
   constructor(opts: ApprovalWatcherOptions) {
@@ -60,21 +70,33 @@ export class ApprovalWatcher {
   }
 
   observe(chunk: string): void {
-    if (this.pending) return; // the open dialog keeps redrawing: one card per dialog
     const now = (this.opts.now ?? Date.now)();
-    if (now < this.quietUntil) return;
+    // Always accumulate: a new dialog can arrive while a card is open or right
+    // after an answer (parallel tool calls).
     this.window = (this.window + chunk).slice(-WINDOW_CHARS);
     const hit = findIntercept(this.opts.agent, this.window);
     if (!hit) return;
+    const key = `${hit.prompt}\u0000${hit.command}`;
+    if (this.pending) {
+      if (this.pending.key === key) return; // the open dialog keeps redrawing: one card per dialog
+      // A different dialog is on screen: answering the old card would send
+      // its keys to the new dialog.
+      this.clear("ended");
+    } else if (key === this.lastKey && now < this.quietUntil) {
+      this.window = ""; // or it would be re-detected once the quiet period ends
+      return; // repaint of the dialog that just closed
+    }
     this.window = "";
     const approveInput = hit.approveInput ?? "\r";
-    if (isSafeCommand(hit.command, this.opts.safeCommands ?? [])) {
+    // Only a command pinned to a single dialog line may skip the phone.
+    if (hit.exact && isSafeCommand(hit.command, this.opts.safeCommands ?? [])) {
+      this.lastKey = key;
       this.quietUntil = now + (this.opts.quietMs ?? 1000);
       void writeKeys(this.opts.write, approveInput);
       return;
     }
     const id = this.opts.newId?.() ?? `a_${randomBytes(4).toString("hex")}`;
-    this.pending = { id, agent: this.opts.agent, command: hit.command, prompt: hit.prompt, approveInput };
+    this.pending = { id, agent: this.opts.agent, command: hit.command, prompt: hit.prompt, approveInput, key };
     this.opts.onPending(this.current!);
   }
 
@@ -97,8 +119,9 @@ export class ApprovalWatcher {
   }
 
   private clear(outcome: ApprovalOutcome): void {
-    const id = this.pending!.id;
+    const { id, key } = this.pending!;
     this.pending = undefined;
+    this.lastKey = key;
     this.window = "";
     this.quietUntil = (this.opts.now ?? Date.now)() + (this.opts.quietMs ?? 1000);
     this.opts.onCleared(id, outcome);

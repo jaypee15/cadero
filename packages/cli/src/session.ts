@@ -106,7 +106,9 @@ export class AgentSession {
       this.recent = "";
       this.lineBuffer = "";
       this.prevLine = "";
-      if (isSafeCommand(hit.command, this.opts.config.safeCommands)) {
+      // Only a command pinned to one dialog line may skip the phone: a looser
+      // extraction can hide a second, unsafe command line.
+      if (hit.exact && isSafeCommand(hit.command, this.opts.config.safeCommands)) {
         void this.writeApproval(hit.approveInput ?? this.opts.autoApproveText ?? "y\r");
         this.sendTerminal(unforwarded);
         return;
