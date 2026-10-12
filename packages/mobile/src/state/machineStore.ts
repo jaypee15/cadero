@@ -66,7 +66,9 @@ export interface MachineStore {
 }
 
 const REJECTED_REASON = "This machine's pairing is no longer valid — run `cadero pair` on it and scan again.";
-const KEY_REASON = "Key mismatch — scan the machine's current QR again.";
+/** The session id the daemon's relay socket stamps on its heartbeats (cli phoneAccess.ts). */
+const DAEMON_HEARTBEAT_ID = "machine";
+const KEY_REASON ="Key mismatch — scan the machine's current QR again.";
 
 interface MachineRuntime {
   stored: StoredMachine;
@@ -207,9 +209,29 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     if (!wasOnline) resyncActive(rt);
   }
 
+  function fromDaemon(event: WireEvent): boolean {
+    switch (event.event) {
+      case "MACHINE_STATE":
+      case "TERMINAL_DATA":
+      case "SESSION_ENDED":
+        return true;
+      case "HEARTBEAT":
+        // The daemon bridge's socket heartbeats as "machine"; phones use
+        // their own per-tab session ids.
+        return event.meta.session_id === DAEMON_HEARTBEAT_ID;
+      default:
+        return false;
+    }
+  }
+
   function handleEvent(rt: MachineRuntime, event: WireEvent): void {
     const roomId = rt.stored.roomId;
     if (runtimes.get(roomId) !== rt) return;
+    // Every paired phone shares the machine room and the relay fans each
+    // frame to all other members, so this socket also hears other phones'
+    // heartbeats, state/catch-up requests, resizes and prompts. Only frames
+    // the daemon sends prove it is there; the rest are ignored entirely.
+    if (!fromDaemon(event)) return;
     noteDaemonAlive(rt);
     if (rt.phase === "offline" && event.event !== "MACHINE_STATE") {
       // The daemon spoke after going silent: it is back. Re-sync the view

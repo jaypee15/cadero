@@ -474,4 +474,43 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
     await env.store.sendPrompt("back");
     expect(env.sentFor("EXECUTE_AGENT_PROMPT")).toHaveLength(1);
   });
+
+  // Every paired phone shares the machine room and the relay fans each frame
+  // to all other members, so this phone also hears other phones' traffic.
+  function otherPhoneFrames(): WireEvent[] {
+    const phone = `phone-${Math.random().toString(16).slice(2)}`;
+    return [
+      { event: "HEARTBEAT", meta: { session_id: phone }, payload: {} },
+      { event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} },
+      { event: "TERMINAL_RESIZE", meta: { session_id: SESSION }, payload: { cols: 80, rows: 24 } },
+      { event: "TERMINAL_CATCHUP_REQUEST", meta: { session_id: SESSION }, payload: {} },
+      { event: "EXECUTE_AGENT_PROMPT", meta: { session_id: SESSION }, payload: { prompt: "hi" } },
+    ];
+  }
+
+  it("another phone's frames do not keep a silent daemon online", async () => {
+    const env = await scripted({ daemonSilentAfterMs: 80 });
+    const deadline = Date.now() + 400;
+    while (Date.now() < deadline && env.phase() === "online") {
+      for (const frame of otherPhoneFrames()) env.daemon(frame);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(env.phase()).toBe("offline");
+  });
+
+  it("an offline machine is revived by the daemon's heartbeat, never by another phone's frames", async () => {
+    const env = await scripted({ daemonSilentAfterMs: 80 });
+    await until(() => env.phase() === "offline", "offline after daemon silence");
+    env.reset();
+    const clearedBefore = env.cleared();
+
+    for (const frame of otherPhoneFrames()) env.daemon(frame);
+    expect(env.phase()).toBe("offline");
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(0);
+    expect(env.cleared()).toBe(clearedBefore);
+
+    env.daemon({ event: "HEARTBEAT", meta: { session_id: "machine" }, payload: {} });
+    expect(env.phase()).toBe("online");
+    expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(1);
+  });
 });
