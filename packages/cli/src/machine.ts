@@ -1,4 +1,4 @@
-import { chmodSync } from "node:fs";
+import { chmodSync, renameSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -33,8 +33,12 @@ export async function loadMachine(caderoDir: string): Promise<MachineRecord | nu
 export async function saveMachine(caderoDir: string, record: MachineRecord): Promise<void> {
   ensurePrivateDir(caderoDir);
   const file = join(caderoDir, MACHINE_FILE);
-  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(file, 0o600);
+  // Write a private temp file and rename it over the old one: readers never
+  // see a half-written key, and the key is never in a world-readable file.
+  const temp = `${file}.${process.pid}.tmp`;
+  await writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(temp, 0o600);
+  renameSync(temp, file);
 }
 
 export async function createMachine(opts: {

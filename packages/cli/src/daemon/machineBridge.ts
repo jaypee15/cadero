@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { WireEvent } from "@cadero/protocol";
 import type { HostedClient, HostedSession } from "./hostedSession.js";
+import { sanitizePrompt } from "./promptText.js";
 import type { DaemonChange } from "./server.js";
 
 export interface BridgeSocket {
@@ -124,7 +125,7 @@ export class MachineBridge {
         return;
       case "EXECUTE_AGENT_PROMPT":
         // Same write as `cadero start`: prompt text into the agent's input, then Enter.
-        session.write(`${event.payload.prompt}\r`);
+        session.write(`${sanitizePrompt(event.payload.prompt)}\r`);
         return;
       default:
         return;

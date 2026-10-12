@@ -58,4 +58,30 @@ describe("CaderoSocket liveness", () => {
     await new Promise((r) => setTimeout(r, 1500));
     expect(relay.connections()).toBeGreaterThanOrEqual(2);
   });
+
+  it("close() resolves even when the server never completes the close handshake", async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    // Pausing the raw socket means the client's close frame is never read, so never answered.
+    wss.on("connection", (ws) => {
+      (ws as unknown as { _socket: import("node:net").Socket })._socket.pause();
+    });
+    cleanups.push(() => {
+      for (const client of wss.clients) client.terminate();
+      return new Promise<void>((resolve) => wss.close(() => resolve()));
+    });
+    const port = (wss.address() as { port: number }).port;
+    const socket = new CaderoSocket({
+      relayUrl: `http://127.0.0.1:${port}`,
+      roomId: "mach_0000000000000000",
+      token: "t",
+      sessionKey: await generateSessionKey(),
+      sessionId: "machine",
+      closeTimeoutMs: 200,
+    });
+    await socket.connect();
+    const started = Date.now();
+    await socket.close();
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
 });

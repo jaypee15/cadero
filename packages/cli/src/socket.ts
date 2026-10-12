@@ -28,6 +28,8 @@ export interface CaderoSocketOptions {
   staleCheckMs?: number;
   /** Called after every successful (re)connect. */
   onOpen?: () => void;
+  /** close() stops waiting for the relay's close handshake after this long (default 3000). */
+  closeTimeoutMs?: number;
 }
 
 export class CaderoSocket {
@@ -197,7 +199,15 @@ export class CaderoSocket {
     const ws = this.ws;
     if (!ws || ws.readyState === WebSocket.CLOSED) return;
     await new Promise<void>((resolve) => {
-      ws.once("close", () => resolve());
+      // A relay that never answers the close frame must not hang shutdown.
+      const timer = setTimeout(() => {
+        ws.terminate();
+        resolve();
+      }, this.opts.closeTimeoutMs ?? 3000);
+      ws.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
       ws.close();
     });
   }

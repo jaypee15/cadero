@@ -44,9 +44,10 @@ async function setup(withMachine = true) {
   writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
   const sockets: FakeSocket[] = [];
   const logs: string[] = [];
+  const source = { listSessions: (): never[] => [], getSession: () => undefined };
   const phone = createPhoneAccess({
     caderoDir: dir,
-    source: { listSessions: () => [], getSession: () => undefined },
+    source,
     log: (l) => logs.push(l),
     makeSocket: (o) => {
       const s = new FakeSocket(o);
@@ -54,7 +55,7 @@ async function setup(withMachine = true) {
       return s;
     },
   });
-  return { phone, sockets, logs };
+  return { phone, sockets, logs, source };
 }
 
 describe("createPhoneAccess", () => {
@@ -82,5 +83,25 @@ describe("createPhoneAccess", () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(sockets[0]!.sent.some((e) => e.event === "MACHINE_STATE")).toBe(true);
     await phone.stop();
+  });
+
+  it("never leaves an unhandled rejection when the bridge cannot start", async () => {
+    const { phone, logs, source } = await setup();
+    source.listSessions = () => {
+      throw new Error("boom");
+    };
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      await phone.reload();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(rejections).toEqual([]);
+      expect(logs.some((l) => l.includes("boom"))).toBe(true);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+      await phone.stop();
+    }
   });
 });

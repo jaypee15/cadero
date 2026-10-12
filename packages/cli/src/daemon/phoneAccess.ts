@@ -55,7 +55,7 @@ export function createPhoneAccess(opts: PhoneAccessOptions): PhoneAccess {
     });
     next = new MachineBridge({ label: machine.label, source: opts.source, socket, log: opts.log });
     bridge = next;
-    void next.start();
+    void next.start().catch((err) => opts.log(`phone bridge failed to start: ${err instanceof Error ? err.message : String(err)}`));
     opts.log(`phone access on: "${machine.label}" via ${machine.relayUrl}`);
   };
 

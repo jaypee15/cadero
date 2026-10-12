@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -78,5 +78,15 @@ describe("machine identity", () => {
     expect(label.length).toBeGreaterThan(0);
     expect(label.length).toBeLessThanOrEqual(64);
     expect(label.endsWith(".local")).toBe(false);
+  });
+
+  it("saves atomically: no temp file is left behind and an existing file is replaced whole", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cm-"));
+    const caderoDir = join(dir, "cadero");
+    await saveMachine(caderoDir, record);
+    await saveMachine(caderoDir, { ...record, label: "Renamed" });
+    expect((await loadMachine(caderoDir))?.label).toBe("Renamed");
+    expect(readdirSync(caderoDir).filter((f) => f.startsWith("machine.json") && f !== "machine.json")).toEqual([]);
+    expect(statSync(join(caderoDir, "machine.json")).mode & 0o777).toBe(0o600);
   });
 });

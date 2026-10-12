@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -254,6 +254,28 @@ describe("runCli", () => {
     const rotated = await run(["pair", "--rotate"]);
     expect(rotated.text).toContain("mach_0000000000000002");
     expect(rotated.text).toContain("Phones paired before must scan this new code");
+  });
+
+  it("pair does not print the QR or the key when stdout is not a terminal", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch;
+    const lines: string[] = [];
+    const code = await runCli(["pair", "--name", "Desk"], {
+      caderoDir: dir,
+      env: {},
+      fetchImpl,
+      isTTY: false,
+      stdout: (l) => lines.push(l),
+      connect: async () => null,
+    });
+    const text = lines.join("\n");
+    const key = JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")).key as string;
+    expect(code).toBe(0);
+    expect(text).toContain("Run this in a terminal to see the pairing QR code.");
+    expect(text).not.toContain("cadero://");
+    expect(text).not.toContain(key);
   });
 
   describe("pair tells the daemon", () => {

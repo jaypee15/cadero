@@ -229,7 +229,12 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       version: CADERO_VERSION,
       log,
       // Exit so the next launcher starts the upgraded daemon.
-      onVersionMismatch: () => void server.close().then(() => process.exit(0)),
+      onVersionMismatch: () =>
+        void (async () => {
+          await phone.stop().catch(() => undefined);
+          await server.close();
+          process.exit(0);
+        })(),
       onChange: (change) => phone.handleChange(change),
       onMachineChanged: () => void phone.reload().catch((e) => log(String(e))),
     });

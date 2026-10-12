@@ -220,4 +220,21 @@ describe("MachineBridge", () => {
     expect(socket.terminal(s.id)).not.toContain("ghost");
     await bridge.stop();
   });
+
+  it("sanitizes phone prompts before they reach the PTY", async () => {
+    const sessions = new Map<string, HostedSession>();
+    const s = bash("s_dddddd", 'stty raw -echo; printf "ready\\n"; got="$(dd bs=1 count=12 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "got=[%s]\\n" "$got"; sleep 5');
+    sessions.set(s.id, s);
+    const socket = new FakeSocket();
+    const bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (id) => sessions.get(id) } });
+    await bridge.start();
+    await until(() => socket.terminal(s.id).includes("ready"));
+    // ESC is dropped and "\n" becomes a space: "ab cd" + the bridge's "\r" = 6 bytes; a second prompt fills the 12-byte read.
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: s.id }, payload: { prompt: "ab\u001b\ncd" } });
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: s.id }, payload: { prompt: "xyzuv" } });
+    await until(() => socket.terminal(s.id).includes("got=["));
+    // a b SP c d CR x y z u v CR
+    expect(socket.terminal(s.id)).toContain("got=[61622063640d78797a75760d]");
+    await bridge.stop();
+  });
 });
