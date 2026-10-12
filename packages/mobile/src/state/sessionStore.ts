@@ -233,7 +233,6 @@ export function createSessionStore(options: SessionStoreOptions = {}): SessionSt
   function handleEvent(roomId: string, event: WireEvent): void {
     const rt = runtimeFor(roomId);
     if (!rt) return;
-    console.log("[e2e-trace] received", event.event);
     rt.rxCount += 1;
     if (event.event === "SESSION_ENDED") {
       rt.state = reduceSession(rt.state, { type: "EVENT", event });
@@ -252,7 +251,6 @@ export function createSessionStore(options: SessionStoreOptions = {}): SessionSt
   function handleGap(roomId: string): void {
     const rt = runtimeFor(roomId);
     if (!rt) return;
-    console.log("[e2e-trace] GAP fired");
     rt.state = reduceSession(rt.state, { type: "GAP" });
     // Re-assert the viewport after a reconnect gap: a resize frame lost while
     // the relay was down must not leave the agent drawing at stale dimensions.
@@ -383,7 +381,6 @@ export function createSessionStore(options: SessionStoreOptions = {}): SessionSt
   },
 
     async sendPrompt(prompt) {
-      console.log("[e2e-trace] sendPrompt:", prompt);
       const rt = runtimeFor(activeId ?? "");
       if (!rt?.socket) return;
       try {

@@ -111,8 +111,12 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     for (const listener of listeners) listener();
   }
 
+  let saving: Promise<void> = Promise.resolve();
+
   function persist(): void {
-    void storage.save([...runtimes.values()].map((rt) => rt.stored)).catch(() => undefined);
+    const list = [...runtimes.values()].map((rt) => rt.stored);
+    // Saves run one after another so an older list can never land last.
+    saving = saving.then(() => storage.save(list)).catch(() => undefined);
   }
 
   function isActive(roomId: string, sessionId: string): boolean {

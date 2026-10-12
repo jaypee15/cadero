@@ -9,13 +9,7 @@ const E2E_TOKEN = process.env.CADERO_E2E_TOKEN as string;
 const PAYLOAD = process.env.CADERO_E2E_PAYLOAD as string;
 
 async function pair(page: Page, payload: string = PAYLOAD): Promise<void> {
-  // TEMP DIAGNOSTIC: log ws frames received by the page + forward the app's
-  // [e2e-trace] console lines.
-  page.on("console", (message) => {
-    if (message.text().startsWith("[e2e-trace]")) {
-      console.log(`[page] ${message.text()}`);
-    }
-  });
+  // TEMP DIAGNOSTIC: log ws frames received by the page.
   page.on("websocket", (ws) => {
     console.log(`[ws-trace] ws opened: ${ws.url()}`);
     ws.on("framereceived", (data) => {

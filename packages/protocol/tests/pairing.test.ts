@@ -114,4 +114,10 @@ describe("machine pairing payloads", () => {
       "not a cadero pairing payload",
     );
   });
+
+  it("rejects a machine kind on a session room and a machine room without the kind", () => {
+    const key = "A".repeat(43);
+    expect(() => parsePairingPayload(`cadero://p?r=cadero.dev&m=room_1&k=${key}&t=m`)).toThrow("not a cadero pairing payload");
+    expect(() => parsePairingPayload(`cadero://p?r=cadero.dev&m=mach_0123456789abcdef&k=${key}`)).toThrow("not a cadero pairing payload");
+  });
 });

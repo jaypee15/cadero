@@ -25,6 +25,14 @@ function parseKind(raw: string | null): "machine" | undefined {
   throw new Error("not a cadero pairing payload");
 }
 
+function checkRoomKind(room: string, kind: "machine" | undefined): void {
+  // Machine rooms are `mach_…` and only they carry the machine kind; a
+  // mismatch means a corrupted or forged payload.
+  if ((kind === "machine") !== room.startsWith("mach_")) {
+    throw new Error("not a cadero pairing payload");
+  }
+}
+
 function withOptional(
   base: { relay: string; room: string; key: string },
   label: string | undefined,
@@ -55,6 +63,7 @@ export function parsePairingPayload(payload: string): ParsedPairing {
     }
     const label = parseLabel(url.searchParams.get("label"));
     const kind = parseKind(url.searchParams.get("kind"));
+    checkRoomKind(room, kind);
     return withOptional({ relay, room, key }, label, kind);
   }
   if (url.protocol === "cadero:" && url.hostname === "p") {
@@ -69,6 +78,7 @@ export function parsePairingPayload(payload: string): ParsedPairing {
     const relay = rawRelay.includes("://") ? rawRelay : `https://${rawRelay}`;
     const label = parseLabel(url.searchParams.get("l"));
     const kind = parseKind(url.searchParams.get("t"));
+    checkRoomKind(room, kind);
     return withOptional({ relay, room, key }, label, kind);
   }
   throw new Error("not a cadero pairing payload");

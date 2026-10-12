@@ -6,7 +6,7 @@ import { createServer } from "@cadero/relay/server.js";
 import { createRoomStore } from "@cadero/relay/rooms.js";
 import { MobileSocket, type MobileSocketOptions } from "../src/realtime/socket";
 import { createMachineStore, type MachineStore } from "../src/state/machineStore";
-import { createMemoryMachineStorage } from "../src/state/machineStorage";
+import { createMemoryMachineStorage, type MachineStorage } from "../src/state/machineStorage";
 import type { SocketLike } from "../src/state/sessionStore";
 
 const redisUrl = "redis://127.0.0.1:6379";
@@ -512,5 +512,40 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
     env.daemon({ event: "HEARTBEAT", meta: { session_id: "machine" }, payload: {} });
     expect(env.phase()).toBe("online");
     expect(env.sentFor("TERMINAL_CATCHUP_REQUEST")).toHaveLength(1);
+  });
+
+  it("serializes storage writes so an older list never lands last", async () => {
+    const KEY = "A".repeat(43);
+    const completed: number[] = [];
+    let lastStored: string[] = [];
+    let calls = 0;
+    const storage: MachineStorage = {
+      load: async () => [],
+      save: async (list) => {
+        const call = (calls += 1);
+        // The first save is slow and the second immediate: unserialized, the
+        // older (one-machine) list would finish last and overwrite the newer.
+        if (call === 1) await new Promise((resolve) => setTimeout(resolve, 50));
+        lastStored = list.map((m) => m.roomId);
+        completed.push(call);
+      },
+    };
+    const factory = (): SocketLike => ({
+      connect: () => Promise.resolve(),
+      send: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    });
+    const store = createMachineStore({ socketFactory: factory, storage, offlineAfterMs: 60_000 });
+    const a = { relay: "http://relay.test", room: "mach_0123456789abcdef", key: KEY, label: "A" };
+    const b = { relay: "http://relay.test", room: "mach_fedcba9876543210", key: KEY, label: "B" };
+    cleanups.push(async () => {
+      await store.removeMachine(a.room);
+      await store.removeMachine(b.room);
+    });
+    await Promise.all([store.addMachine(a, "token"), store.addMachine(b, "token")]);
+    await until(() => completed.length === 2, "both saves");
+
+    expect(completed).toEqual([1, 2]);
+    expect(lastStored).toEqual([a.room, b.room]);
   });
 });
