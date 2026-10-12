@@ -128,15 +128,47 @@ describe("approval events", () => {
     expect(WireEventSchema.safeParse({ event: "ANSWER_APPROVAL", meta, payload: { approval_id: "a", decision: "ALWAYS" } }).success).toBe(false);
   });
 
-  it("machine sessions may carry a pending approval", () => {
-    const parsed = WireEventSchema.safeParse({
-      event: "MACHINE_STATE",
-      meta: { session_id: "machine" },
-      payload: {
-        machine: { label: "M" },
-        sessions: [{ id: "s_1", agent: "codex", cwd: "/", title: "/", started_at: 1, desk_attached: false, pending_approval: { approval_id: "a_1", agent: "codex", command: "ls" } }],
-      },
-    });
+  it("machine sessions may carry a pending approval and keep its fields", () => {
+    const parsed = WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "codex", command: "ls" }));
     expect(parsed.success).toBe(true);
+    const sessions = parsed.success && parsed.data.event === "MACHINE_STATE" ? parsed.data.payload.sessions : [];
+    expect(sessions[0]?.pending_approval).toEqual({ approval_id: "a_1", agent: "codex", command: "ls" });
+  });
+
+  it("rejects a pending approval with an unknown agent or empty id", () => {
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "bash", command: "ls" })).success).toBe(false);
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "", agent: "codex", command: "ls" })).success).toBe(false);
   });
 });
+
+describe("approval field bounds", () => {
+  const meta = { session_id: "s_ab12cd" };
+  const pending = (overrides: Record<string, unknown>) => ({
+    event: "APPROVAL_PENDING",
+    meta,
+    payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?", ...overrides },
+  });
+
+  it("accepts command and prompt at 500 chars and rejects 501", () => {
+    expect(WireEventSchema.safeParse(pending({ command: "c".repeat(500) })).success).toBe(true);
+    expect(WireEventSchema.safeParse(pending({ command: "c".repeat(501) })).success).toBe(false);
+    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(500) })).success).toBe(true);
+    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(501) })).success).toBe(false);
+  });
+
+  it("accepts approval_id at 64 chars and rejects 65", () => {
+    expect(WireEventSchema.safeParse(pending({ approval_id: "a".repeat(64) })).success).toBe(true);
+    expect(WireEventSchema.safeParse(pending({ approval_id: "a".repeat(65) })).success).toBe(false);
+  });
+});
+
+function machineWithPending(pending_approval: unknown) {
+  return {
+    event: "MACHINE_STATE",
+    meta: { session_id: "machine" },
+    payload: {
+      machine: { label: "M" },
+      sessions: [{ id: "s_1", agent: "codex", cwd: "/", title: "/", started_at: 1, desk_attached: false, pending_approval }],
+    },
+  };
+}

@@ -74,8 +74,6 @@ export const TerminalCatchupRequestSchema = z.object({
   payload: z.object({}).strict(),
 });
 
-// A machine room multiplexes every daemon session; the phone learns which
-// sessions exist (and which have a desk terminal attached) from this list.
 // The daemon saw an agent's permission dialog on screen; the phone shows a card.
 export const ApprovalPendingSchema = z.object({
   event: z.literal("APPROVAL_PENDING"),
@@ -107,6 +105,8 @@ export const AnswerApprovalSchema = z.object({
   }),
 });
 
+// A machine room multiplexes every daemon session; the phone learns which
+// sessions exist (and which have a desk terminal attached) from this list.
 export const MachineSessionSchema = z.object({
   id: z.string().min(1),
   agent: AgentEnum,
