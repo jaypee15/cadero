@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { detectIntercept, isSafeCommand } from "../src/intercept.js";
+import { detectIntercept, findIntercept, isSafeCommand } from "../src/intercept.js";
 
 describe("detectIntercept", () => {
   it("catches claude tool-confirmation prompts and extracts the command", () => {
@@ -83,4 +83,10 @@ describe("isSafeCommand", () => {
     expect(isSafeCommand("npm  test", ["npm test"])).toBe(true);
     expect(isSafeCommand("npm run build", ["npm test"])).toBe(false);
   });
+});
+
+it("detects Claude's file dialogs and Codex's command dialog with explicit approve keys", () => {
+  expect(findIntercept("claude", "Do you want to create a.txt?\n❯ 1. Yes\n")?.approveInput).toBe("\r");
+  const codex = findIntercept("codex", "Would you like to run the following command?\n\n  $ ls -la\n\n› 1. Yes, proceed (y)\n");
+  expect(codex).toMatchObject({ command: "ls -la", approveInput: "y" });
 });

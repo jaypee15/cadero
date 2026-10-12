@@ -17,10 +17,20 @@ interface PatternDefinition {
 }
 
 const CLAUDE_PATTERNS: PatternDefinition[] = [
-  { pattern: /Do you want to (make|proceed|run|execute)[^\n?]*\?[^\n]*/i },
+  {
+    // The Bash dialog lists the command, then a description, then the question;
+    // the line before the question is the description, so anchor on the
+    // "Bash command" header to extract the command itself.
+    pattern: /Bash command\s+[^\n]+[\s\S]{0,400}?Do you want to proceed\?[^\n]*/i,
+    commandPattern: /Bash command\s+([^\n]+)/i,
+    approveInput: "\r",
+  },
+  // Bash ("Do you want to proceed?") and file dialogs ("Do you want to create a.txt?"):
+  // option 1 "Yes" is preselected, so Enter approves (spike 2026-10-12).
+  { pattern: /Do you want to (make|proceed|run|execute|create|edit|write|delete)[^\n?]*\?[^\n]*/i, approveInput: "\r" },
   { pattern: /\[(y\/N|Y\/n|yes\/no)\]\s*$/i },
   { pattern: /Press Enter to continue[^\n]*/i },
-  { pattern: /Allow[^\n?]*\?[^\n]*/i },
+  { pattern: /Allow[^\n?]*\?[^\n]*/i, approveInput: "\r" },
   {
     // Claude Code's first-run workspace trust dialog is a selection list with
     // "❯ No, exit" preselected. Approval is arrow-down (to "Yes, I trust this
@@ -51,6 +61,14 @@ const OPENCODE_PATTERNS: PatternDefinition[] = [
 ];
 
 const CODEX_PATTERNS: PatternDefinition[] = [
+  {
+    // Codex's command approval (spike 2026-10-12, 0.148.0): "Would you like to
+    // run the following command?" … "$ <cmd>" … "› 1. Yes, proceed (y)".
+    // "y" approves once; Esc declines.
+    pattern: /Would you like to run the following command\?[\s\S]{0,400}?Yes, proceed/i,
+    commandPattern: /\$\s+([^\n]+)/,
+    approveInput: "y",
+  },
   {
     // Codex's first-run directory trust dialog (probe-verified 0.148.0):
     // "› 1. Yes, continue  2. No, quit  Press enter to continue" — Yes is
