@@ -108,6 +108,26 @@ describe("runCli", () => {
     expect(errs.join("\n")).toContain("cadero login");
   });
 
+  it("start --session prints a one-line deprecation notice to stderr", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    const errs: string[] = [];
+    const lines: string[] = [];
+    await runCli(["start", "--session", "--relay-url", "https://r.example.com"], {
+      caderoDir: dir,
+      stdout: (line) => lines.push(line),
+      stderr: (line) => errs.push(line),
+    });
+    expect(errs).toContain("cadero start --session is deprecated and will be removed; use cadero pair + cadero claude");
+    expect(lines.join("\n")).not.toContain("deprecated");
+  });
+
+  it("start without --session prints no deprecation notice", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    const errs: string[] = [];
+    await runCli(["start"], { caderoDir: dir, stderr: (line) => errs.push(line) });
+    expect(errs.join("\n")).not.toContain("deprecated");
+  });
+
   it("start defaults to the deployed relay when none is given", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
     writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "tok" }));
@@ -189,6 +209,7 @@ describe("runCli", () => {
       stdout: (l) => lines.push(l),
       stderr: (l) => errs.push(l),
       connect: async () => null,
+      waitForEnter: async () => undefined,
     });
     expect(urls).toEqual(["https://cadero.dev/v1/machines"]);
     expect(JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")).roomId).toBe("mach_0000000000000001");
@@ -197,6 +218,64 @@ describe("runCli", () => {
     expect(errs.join("\n")).toContain("cadero start now runs claude through the Cadero daemon");
     expect(errs.join("\n")).toContain("'claude' not found on PATH");
     expect(code).toBe(127);
+  });
+
+  it("first-run start on a terminal waits for Enter after the QR before starting the agent", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch;
+    const lines: string[] = [];
+    const errs: string[] = [];
+    let pressEnter!: () => void;
+    let waited = 0;
+    const run = runCli(["start"], {
+      caderoDir: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      fetchImpl,
+      isTTY: true,
+      stdout: (l) => lines.push(l),
+      stderr: (l) => errs.push(l),
+      connect: async () => null,
+      waitForEnter: () => {
+        waited += 1;
+        return new Promise<void>((resolve) => (pressEnter = resolve));
+      },
+    });
+    for (let i = 0; i < 100 && waited === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(waited).toBe(1);
+    expect(lines.join("\n")).toContain("t=m");
+    expect(lines.join("\n")).toContain("Press Enter once you've scanned the code");
+    await new Promise((r) => setTimeout(r, 50));
+    // The agent (whose screen would wipe the QR) has not been started.
+    expect(errs.join("\n")).not.toContain("not found on PATH");
+    pressEnter();
+    expect(await run).toBe(127);
+    expect(errs.join("\n")).toContain("'claude' not found on PATH");
+  });
+
+  it("first-run start without a terminal does not wait for Enter", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch;
+    const lines: string[] = [];
+    let waited = 0;
+    const code = await runCli(["start"], {
+      caderoDir: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      fetchImpl,
+      isTTY: false,
+      stdout: (l) => lines.push(l),
+      stderr: () => undefined,
+      connect: async () => null,
+      waitForEnter: async () => {
+        waited += 1;
+      },
+    });
+    expect(code).toBe(127);
+    expect(waited).toBe(0);
+    expect(lines.join("\n")).not.toContain("Press Enter");
   });
 
   it("start on a paired machine shows no QR and goes straight to the agent", async () => {

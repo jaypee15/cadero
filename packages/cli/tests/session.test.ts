@@ -228,6 +228,81 @@ describe("AgentSession", () => {
     session.stop();
   });
 
+  it("approves with the detected dialog's keys, never the phone-supplied input_payload", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
+    const agent = stubAgent(dir, 'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -r -n 1 k; printf " key=[%s]" "$k"');
+    const socket = new FakeSocket();
+    const session = new AgentSession({
+      agent: "claude",
+      command: "bash",
+      args: [agent],
+      cwd: dir,
+      socket: socket as never,
+      sessionId: "sess_1",
+      config: { safeCommands: [] },
+    });
+    session.start();
+    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
+    socket.handler!({
+      event: "RESOLVE_INTERCEPT",
+      meta: { session_id: "sess_1" },
+      payload: { decision: "APPROVE", input_payload: "n\r" },
+    } as WireEvent);
+    await socket.until(() => socket.joined().includes(" key=["));
+    expect(socket.joined()).toContain(" key=[y]");
+    session.stop();
+  });
+
+  it("writes phone prompts as text only: newlines and control bytes never act as keystrokes", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
+    const agent = stubAgent(dir, 'read -r line; printf "prompted:[%s]" "$line"');
+    const socket = new FakeSocket();
+    const session = new AgentSession({
+      agent: "claude",
+      command: "bash",
+      args: [agent],
+      cwd: dir,
+      socket: socket as never,
+      sessionId: "sess_1",
+      config: { safeCommands: [] },
+    });
+    session.start();
+    await new Promise((r) => setTimeout(r, 300));
+    socket.handler!({
+      event: "EXECUTE_AGENT_PROMPT",
+      meta: { session_id: "sess_1" },
+      payload: { prompt: "first\nsecond\u001bthird\u0003" },
+    } as WireEvent);
+    await socket.until(() => socket.joined().includes("prompted:["));
+    expect(socket.joined()).toContain("prompted:[first secondthird]");
+    session.stop();
+  });
+
+  it("refuses a phone prompt while an intercept is pending", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
+    const agent = stubAgent(dir, 'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -r -n 1 k; printf " key=[%s]" "$k"');
+    const socket = new FakeSocket();
+    const session = new AgentSession({
+      agent: "claude",
+      command: "bash",
+      args: [agent],
+      cwd: dir,
+      socket: socket as never,
+      sessionId: "sess_1",
+      config: { safeCommands: [] },
+    });
+    session.start();
+    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
+    socket.handler!({
+      event: "EXECUTE_AGENT_PROMPT",
+      meta: { session_id: "sess_1" },
+      payload: { prompt: "yes" },
+    } as WireEvent);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(socket.joined()).not.toContain(" key=[");
+    session.stop();
+  });
+
   it("drops frames without crashing while the socket is reconnecting", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
     const agent = stubAgent(dir, 'printf "one\\n"; sleep 0.4; printf "two\\n"');

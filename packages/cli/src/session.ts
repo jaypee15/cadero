@@ -1,6 +1,7 @@
 import type { WireEvent } from "@cadero/protocol";
 import { createPtySession, type PtySession } from "./pty.js";
 import { findIntercept, type AgentName } from "./intercept.js";
+import { sanitizePrompt } from "./daemon/promptText.js";
 
 /** Spec §6: an intercept with no mobile response is denied after 15 minutes. */
 export const INTERCEPT_TIMEOUT_MS = 900000;
@@ -180,9 +181,9 @@ export class AgentSession {
       const pending = this.pending;
       this.pending = undefined;
       if (event.payload.decision === "APPROVE") {
-        await this.writeApproval(
-          event.payload.input_payload ?? pending.approveInput ?? "y\r",
-        );
+        // Only the detected dialog's own keys: a phone-supplied input_payload
+        // would be arbitrary keystrokes into the agent.
+        await this.writeApproval(pending.approveInput ?? "y\r");
       } else {
         this.pty?.write("\u001b");
       }
@@ -202,7 +203,10 @@ export class AgentSession {
       return;
     }
     if (event.event === "EXECUTE_AGENT_PROMPT") {
-      this.pty?.write(`${event.payload.prompt}\r`);
+      // A prompt typed into an open dialog would answer it.
+      if (this.pending) return;
+      // Prompt text, never keystrokes (newlines, Esc, Ctrl-C are dropped).
+      this.pty?.write(`${sanitizePrompt(event.payload.prompt)}\r`);
     }
   }
 

@@ -33,6 +33,25 @@ export interface RunOptions {
   stderr?: (line: string) => void;
   /** Override for the process.stdout.isTTY check (tests). */
   isTTY?: boolean;
+  /** Resolves once the user presses Enter (default: reads the terminal's stdin). */
+  waitForEnter?: () => Promise<void>;
+}
+
+/** Resolves on the first Enter typed on `stdin`; at once when it is not a terminal. */
+function waitForEnterOn(stdin: TerminalIO["stdin"]): Promise<void> {
+  if (!stdin.isTTY) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onData = (data: Buffer | string) => {
+      const text = typeof data === "string" ? data : data.toString("utf8");
+      if (!/[\r\n]/.test(text)) return;
+      stdin.off("data", onData);
+      // Released so the launcher can take the terminal over.
+      stdin.pause();
+      resolve();
+    };
+    stdin.on("data", onData);
+    stdin.resume();
+  });
 }
 
 /** Spec: agent output stays hidden this long so the QR stays scannable. */
@@ -284,6 +303,7 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
         i += 1;
       }
     }
+    if (sessionFlow) err("cadero start --session is deprecated and will be removed; use cadero pair + cadero claude");
     if (agent !== "claude" && agent !== "opencode" && agent !== "codex") {
       err(`unknown agent '${agent}' (use claude, opencode, or codex)`);
       return 1;
@@ -310,11 +330,17 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
           err(`cadero: could not pair this machine: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
-        await printPairingQr(out, machinePairingPayload(machine), opts.isTTY ?? process.stdout.isTTY ?? false);
+        const tty = opts.isTTY ?? process.stdout.isTTY ?? false;
+        await printPairingQr(out, machinePairingPayload(machine), tty);
         out(`Scan with the Cadero app to add "${machine.label}". You only need to do this once per computer.`);
         const notified = await notifyDaemonOfMachine(launcherConnect);
         if (notified === "busy-older") err(PAIR_DAEMON_BUSY);
         else if (notified === "unreachable") err(PAIR_DAEMON_UNREACHABLE);
+        if (tty) {
+          // The agent's full-screen UI would wipe the QR before it is scanned.
+          out("Press Enter once you've scanned the code…");
+          await (opts.waitForEnter ?? (() => waitForEnterOn(io.stdin)))();
+        }
       }
       err(
         `cadero start now runs ${agent} through the Cadero daemon — every session on this computer shows on your paired phone. ` +
