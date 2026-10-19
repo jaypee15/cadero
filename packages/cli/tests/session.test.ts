@@ -109,7 +109,7 @@ describe("AgentSession", () => {
     const agent = stubAgent(
       dir,
       // Screen-scraped text is never trusted enough to auto-approve.
-      'printf "Bash command\\n\\n  npm test\\n  Run the tests\\n\\nDo you want to proceed?\\n> 1. Yes\\n  2. No\\n"; read -n 1; printf " done"',
+      'printf "Bash command\\n\\n  npm test\\n  Run the tests\\n\\nDo you want to proceed?\\n❯ 1. Yes\\n  2. No\\n"; read -n 1; printf " done"',
     );
     const socket = new FakeSocket();
     const session = new AgentSession({

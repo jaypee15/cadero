@@ -108,7 +108,8 @@ describe("command fidelity", () => {
 
   it("marks an over-long command with an ellipsis", () => {
     const hit = findIntercept("claude", bash(`  ls ${"a".repeat(600)}\n  d`));
-    expect(hit?.command.endsWith("…")).toBe(true);
+    expect(hit?.command).toMatch(/… \[\d+ more characters\]$/);
+    expect(hit?.command.length).toBeLessThanOrEqual(500);
   });
 });
 

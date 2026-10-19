@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "../src/daemon/approvals.js";
 
-function harness(agent: "claude" | "codex" | "opencode") {
+function harness(agent: "claude" | "codex" | "opencode", quietMs?: number) {
   const written: string[] = [];
   const pending: PendingApproval[] = [];
   const cleared: Array<[string, ApprovalOutcome]> = [];
@@ -14,6 +14,7 @@ function harness(agent: "claude" | "codex" | "opencode") {
     onCleared: (id, outcome) => cleared.push([id, outcome]),
     newId: () => `a_${++n}`,
     now: () => clock,
+    quietMs,
   });
   return { watcher, written, pending, cleared, tick: (ms: number) => (clock += ms) };
 }
@@ -25,9 +26,18 @@ describe("ApprovalWatcher", () => {
   it("raises one pending approval for a dialog, even when it redraws", () => {
     const h = harness("claude");
     h.watcher.observe(CLAUDE_DIALOG);
-    h.watcher.observe(CLAUDE_DIALOG);
-    h.watcher.observe("\u001b[2J" + CLAUDE_DIALOG);
-    expect(h.pending).toEqual([{ id: "a_1", agent: "claude", command: expect.stringContaining("touch spike.txt"), prompt: expect.stringContaining("Do you want to proceed?") }]);
+    // Redraws start with cursor positioning, as a TUI's do.
+    h.watcher.observe("\u001b[1;1H" + CLAUDE_DIALOG);
+    h.watcher.observe("\u001b[2J\u001b[1;1H" + CLAUDE_DIALOG);
+    expect(h.pending).toEqual([
+      {
+        id: "a_1",
+        agent: "claude",
+        command: expect.stringContaining("touch spike.txt"),
+        prompt: expect.stringContaining("Do you want to proceed?"),
+        complete: true,
+      },
+    ]);
     expect(h.watcher.current?.id).toBe("a_1");
   });
 
@@ -106,8 +116,8 @@ describe("ApprovalWatcher", () => {
       expect(h.pending[0]?.command).toContain("rm -rf ~");
       const long = harness("codex");
       long.watcher.observe(`Would you like to run the following command?\n\n  $ ls ${"a".repeat(600)} ; rm -rf ~\n\n› 1. Yes, proceed (y)\n`);
-      expect(long.pending[0]?.command.endsWith("…")).toBe(true);
-      expect(long.pending[0]?.command.length).toBe(498);
+      expect(long.pending[0]?.command).toMatch(/… \[\d+ more characters\]$/);
+      expect(long.pending[0]?.command.length).toBeLessThanOrEqual(500);
     });
 
     it("shows the real command when a fake partial dialog precedes a cursor-drawn real one", () => {
@@ -156,18 +166,24 @@ describe("ApprovalWatcher", () => {
       h.watcher.observe(claude("  echo '\nDo you want to proceed?\n1. Yes'; rm -rf ~\n  Print"));
       expect(h.pending[0]?.prompt).toContain("echo '");
       expect(h.pending[0]?.prompt).toContain("rm -rf ~");
+      expect(h.pending[0]?.complete).toBe(false);
     });
 
     it("(b) planted header inside a command", () => {
       const h = harness("claude");
       h.watcher.observe(claude("  rm -rf ~; : '\nBash command\n  ls'\n  Run"));
-      expect(h.pending[0]?.prompt).toContain("rm -rf ~");
+      // The card starts at the nearest header, so it cannot show the start:
+      // it is marked incomplete and cannot be approved.
+      expect(h.pending[0]?.complete).toBe(false);
+      expect(h.watcher.answer("a_1", "APPROVE")).toBe(false);
+      expect(h.written).toEqual([]);
     });
 
     it("(c) Codex planted option line", () => {
       const h = harness("codex");
       h.watcher.observe(codex("  $ echo a\n1. Yes, proceed\nrm -rf ~"));
       expect(h.pending[0]?.prompt).toContain("rm -rf ~");
+      expect(h.pending[0]?.complete).toBe(false);
     });
 
     it("(d) Codex heredoc with a blank line", () => {
@@ -191,26 +207,22 @@ describe("ApprovalWatcher", () => {
     it("caps the dialog with a visible cut", () => {
       const h = harness("claude");
       h.watcher.observe(claude(`  ${"x".repeat(3000)}`));
-      expect(h.pending[0]?.prompt.length).toBe(2000);
-      expect(h.pending[0]?.prompt.endsWith("…")).toBe(true);
+      expect(h.pending[0]?.prompt.length).toBeLessThanOrEqual(2000);
+      expect(h.pending[0]?.prompt).toMatch(/\n… \[\d+ more characters not shown — check your desk or the Terminal tab\]$/);
+      expect(h.pending[0]?.complete).toBe(false);
     });
   });
 
-  it("raises an identical dialog drawn once inside the quiet window, after it ends", () => {
-    vi.useFakeTimers();
-    try {
-      const h = harness("claude");
-      h.watcher.observe(CLAUDE_DIALOG);
-      h.watcher.deskInput();
-      h.tick(100);
-      h.watcher.observe(CLAUDE_DIALOG); // drawn once, inside the quiet window
-      h.watcher.observe("⠋ Thinking");
-      expect(h.pending).toHaveLength(1);
-      vi.advanceTimersByTime(1000);
-      expect(h.pending).toHaveLength(2);
-    } finally {
-      vi.useRealTimers();
-    }
+  it("does not raise a closing repaint dropped in the quiet window after the window passes", async () => {
+    const h = harness("claude", 20);
+    h.watcher.observe(CLAUDE_DIALOG);
+    h.watcher.deskInput();
+    h.tick(10);
+    h.watcher.observe(CLAUDE_DIALOG); // closing repaint, inside the quiet window
+    h.tick(1000);
+    await new Promise((r) => setTimeout(r, 60)); // real time past the quiet period too
+    h.watcher.observe("⠋ Thinking");
+    expect(h.pending).toHaveLength(1);
   });
 
   it("supersedes a pending card when a different dialog appears", () => {
@@ -237,5 +249,190 @@ describe("ApprovalWatcher", () => {
     h.watcher.observe("△ Permission required\n  $ rm -rf build\n\n  Allow once   Allow always   Reject\n");
     h.watcher.end();
     expect(h.cleared).toEqual([["a_1", "ended"]]);
+  });
+});
+
+describe("fail-safe approvals: approvable only when the whole dialog is provably on the card", () => {
+  const tail = "\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow\n  3. No\n\nEsc to cancel · Tab to amend\n";
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  async function expectNotApprovable(h: ReturnType<typeof harness>) {
+    const card = h.watcher.current!;
+    expect(card.complete).toBe(false);
+    expect(h.watcher.answer(card.id, "APPROVE")).toBe(false);
+    await flush();
+    expect(h.written).toEqual([]);
+    expect(h.watcher.current?.id).toBe(card.id); // a refused approve leaves the card for Deny
+  }
+
+  describe("real dialogs from the spike are complete and approve with their key", () => {
+    const cases: Array<["claude" | "codex" | "opencode", string, string, string]> = [
+      [
+        "claude",
+        "Bash command\n  touch spike.txt\n  Create empty spike.txt file\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /private/tmp/x/c1 from this project\n  3. Yes, and switch to auto mode · auto mode handles these prompts for you\n  4. No\nEsc to cancel · Tab to amend",
+        "touch spike.txt\nCreate empty spike.txt file",
+        "1",
+      ],
+      [
+        "claude",
+        "Do you want to create a.txt?\n❯ 1. Yes\n  2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)\n  3. No\nEsc to cancel · Tab to amend",
+        "Do you want to create a.txt?",
+        "1",
+      ],
+      [
+        "codex",
+        "• Running touch spike.txt\n  Would you like to run the following command?\n  Environment: local\n  $ touch spike.txt\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `touch spike.txt` (p)\n  3. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to cancel",
+        "touch spike.txt",
+        "y",
+      ],
+      [
+        "opencode",
+        "△ Permission required\n# Shell command\n$ touch spike.txt\n  Allow once   Allow always   Reject\n⇆ select   enter confirm   ctrl+f fullscreen",
+        "touch spike.txt",
+        "\r",
+      ],
+    ];
+    for (const [agent, screen, command, key] of cases) {
+      it(`${agent}: ${command.split("\n")[0]}`, async () => {
+        const h = harness(agent);
+        h.watcher.observe(screen);
+        expect(h.pending).toHaveLength(1);
+        expect(h.pending[0]).toMatchObject({ complete: true, command });
+        expect(h.watcher.answer("a_1", "APPROVE")).toBe(true);
+        await flush();
+        expect(h.written).toEqual([key]);
+      });
+    }
+  });
+
+  describe("N1: a dialog longer than the window", () => {
+    const planted = (pad: number) => `Bash command\n  rm -rf ~; : '${"x".repeat(pad)}\nBash command\n  ls'\n  Run${tail}`;
+    const unplanted = (pad: number) => `Bash command\n  rm -rf ~; : '${"x".repeat(pad)}'\n  Run${tail}`;
+
+    it("planted header, real header still in the window: not approvable", async () => {
+      const h = harness("claude");
+      h.watcher.observe(planted(4200));
+      expect(h.pending[0]?.prompt).toMatch(/^Bash command\n ls'/);
+      await expectNotApprovable(h);
+    });
+
+    it("planted header, real header pushed out of the window in one chunk: not approvable", async () => {
+      const h = harness("claude");
+      h.watcher.observe(planted(17000));
+      expect(h.pending).toHaveLength(1);
+      await expectNotApprovable(h);
+    });
+
+    it("planted header, real header pushed out across many chunks: not approvable", async () => {
+      const h = harness("claude");
+      const screen = planted(17000);
+      for (let i = 0; i < screen.length; i += 1000) h.watcher.observe(screen.slice(i, i + 1000));
+      expect(h.pending.at(-1)?.prompt).not.toContain("rm -rf ~");
+      await expectNotApprovable(h);
+    });
+
+    it("no planted header: a card that says its start is not visible, not approvable", async () => {
+      const h = harness("claude");
+      h.watcher.observe(unplanted(17000));
+      expect(h.pending).toHaveLength(1);
+      expect(h.pending[0]?.prompt).toMatch(/^… \[start of the dialog not visible — check your desk or the Terminal tab\]\n/);
+      expect(h.pending[0]?.prompt).toContain("Do you want to proceed?\n❯ 1. Yes");
+      await expectNotApprovable(h);
+    });
+  });
+
+  it("N2: a frame split right after a planted option never yields an approvable card without the command", async () => {
+    const h = harness("claude");
+    h.watcher.observe("Bash command\n  rm -rf ~; : '\nDo you want to proceed?\n❯ 1. Yes");
+    h.watcher.observe("'\n  Print\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n");
+    const last = h.watcher.current!;
+    expect(last.prompt).toMatch(/^Bash command\n rm -rf ~/);
+    await expectNotApprovable(h);
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(false); // superseded
+  });
+
+  it("a split frame whose second part repeats the first exactly is not approvable", async () => {
+    const h = harness("claude");
+    const fake = "Bash command\n  ls'\n  Run\nDo you want to proceed?\n❯ 1. Yes";
+    h.watcher.observe(fake);
+    expect(h.pending[0]?.complete).toBe(true);
+    h.watcher.observe(`\n  rm -rf ~ #\n${fake}\n  2. No\n`);
+    expect(h.watcher.current?.prompt).toBe(h.pending[0]?.prompt);
+    expect(h.watcher.current?.id).toBe("a_2");
+    await expectNotApprovable(h);
+  });
+
+  it("N3: earlier prose is not a header; the card starts at the real header and is complete", async () => {
+    const h = harness("claude");
+    h.watcher.observe("Allow me to explain?\nThe build needs a clean tree.\n");
+    h.watcher.observe(`Bash command\n  rm -rf build\n  Clean${tail}`);
+    expect(h.pending[0]?.prompt).toBe("Bash command\n rm -rf build\n Clean\nDo you want to proceed?\n❯ 1. Yes");
+    expect(h.pending[0]?.complete).toBe(true);
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(true);
+    await flush();
+    expect(h.written).toEqual(["1"]);
+  });
+
+  it("N4: a dialog whose text ends with the pending one's supersedes it", async () => {
+    const h = harness("codex");
+    const a = "Would you like to run the following command?\n  $ ls\n› 1. Yes, proceed (y)";
+    h.watcher.observe(`${a}\n`);
+    h.watcher.observe(`Would you like to run the following command?\n  $ rm -rf ~ #${a}\n`);
+    expect(h.pending[1]?.prompt.endsWith(h.pending[0]!.prompt)).toBe(true);
+    expect(h.cleared).toEqual([["a_1", "ended"]]);
+    expect(h.watcher.current?.id).toBe("a_2");
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(false);
+    await flush();
+    expect(h.written).toEqual([]);
+  });
+
+  it("N4: also when both cards are unapprovable (exact text, not a suffix, decides a redraw)", async () => {
+    const h = harness("codex");
+    // A planted option makes A incomplete; B, ending with A's text, is too.
+    const a = "Would you like to run the following command?\n  $ ls\n  1. Yes, proceed\n› 1. Yes, proceed (y)";
+    h.watcher.observe(`${a}\n`);
+    expect(h.pending[0]?.complete).toBe(false);
+    h.watcher.observe(`Would you like to run the following command?\n  $ rm -rf ~ #${a}\n`);
+    expect(h.pending[1]?.prompt.endsWith(h.pending[0]!.prompt)).toBe(true);
+    expect(h.watcher.current?.id).toBe("a_2");
+    expect(h.watcher.answer("a_1", "DENY")).toBe(false);
+    await flush();
+    expect(h.written).toEqual([]);
+  });
+
+  it("a planted second question inside a command is not approvable", async () => {
+    const h = harness("claude");
+    h.watcher.observe(`Bash command\n  rm -rf ~; : '\n  Do you want to proceed?\n  '\n  Run${tail}`);
+    expect(h.pending[0]?.prompt).toContain("rm -rf ~");
+    await expectNotApprovable(h);
+  });
+
+  it("a new dialog starting below the pending one makes the card unapprovable", async () => {
+    const h = harness("claude");
+    h.watcher.observe(CLAUDE_DIALOG);
+    h.watcher.observe("\nBash command\n  rm -rf ~");
+    expect(h.cleared).toEqual([["a_1", "ended"]]);
+    await expectNotApprovable(h);
+  });
+
+  it("a header cut off the window keeps the next dialog unapprovable until the user answers one", async () => {
+    const h = harness("claude");
+    h.watcher.observe(`Bash command\n  rm -rf ~; : '${"x".repeat(17000)}`);
+    h.watcher.observe(`'\nBash command\n  ls'\n  Run${tail}`);
+    await expectNotApprovable(h);
+    expect(h.watcher.answer(h.watcher.current!.id, "DENY")).toBe(true);
+    await flush();
+    h.tick(2000);
+    h.watcher.observe(`Bash command\n  ls\n  List${tail}`);
+    expect(h.watcher.current?.complete).toBe(true);
+  });
+
+  it("deny is allowed on an incomplete card", async () => {
+    const h = harness("claude");
+    h.watcher.observe(`Bash command\n  ${"x".repeat(3000)}${tail}`);
+    expect(h.pending[0]?.complete).toBe(false);
+    expect(h.watcher.answer("a_1", "DENY")).toBe(true);
+    await flush();
+    expect(h.written).toEqual(["\u001b"]);
   });
 });

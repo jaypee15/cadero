@@ -83,6 +83,9 @@ export const ApprovalPendingSchema = z.object({
     agent: AgentEnum,
     command: z.string().max(500),
     prompt: z.string().max(2000),
+    // Only a dialog provably whole on the card may be approved from the phone;
+    // an incomplete card is Deny-only.
+    complete: z.boolean(),
   }),
 });
 
@@ -115,7 +118,7 @@ export const MachineSessionSchema = z.object({
   started_at: z.number().int().nonnegative(),
   desk_attached: z.boolean(),
   pending_approval: z
-    .object({ approval_id: approvalId, agent: AgentEnum, command: z.string().max(500) })
+    .object({ approval_id: approvalId, agent: AgentEnum, command: z.string().max(500), complete: z.boolean() })
     .optional(),
 });
 

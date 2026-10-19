@@ -115,7 +115,7 @@ describe("approval events", () => {
   const meta = { session_id: "s_ab12cd" };
   it("accepts pending, cleared and answer", () => {
     for (const event of [
-      { event: "APPROVAL_PENDING", meta, payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?" } },
+      { event: "APPROVAL_PENDING", meta, payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?", complete: true } },
       { event: "APPROVAL_CLEARED", meta, payload: { approval_id: "a_1", outcome: "desk" } },
       { event: "ANSWER_APPROVAL", meta, payload: { approval_id: "a_1", decision: "DENY" } },
     ]) {
@@ -129,15 +129,24 @@ describe("approval events", () => {
   });
 
   it("machine sessions may carry a pending approval and keep its fields", () => {
-    const parsed = WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "codex", command: "ls" }));
+    const parsed = WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "codex", command: "ls", complete: false }));
     expect(parsed.success).toBe(true);
     const sessions = parsed.success && parsed.data.event === "MACHINE_STATE" ? parsed.data.payload.sessions : [];
-    expect(sessions[0]?.pending_approval).toEqual({ approval_id: "a_1", agent: "codex", command: "ls" });
+    expect(sessions[0]?.pending_approval).toEqual({ approval_id: "a_1", agent: "codex", command: "ls", complete: false });
   });
 
   it("rejects a pending approval with an unknown agent or empty id", () => {
-    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "bash", command: "ls" })).success).toBe(false);
-    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "", agent: "codex", command: "ls" })).success).toBe(false);
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "bash", command: "ls", complete: true })).success).toBe(false);
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "", agent: "codex", command: "ls", complete: true })).success).toBe(false);
+  });
+
+  it("requires a boolean complete flag on pending approvals", () => {
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "codex", command: "ls" })).success).toBe(false);
+    expect(WireEventSchema.safeParse(machineWithPending({ approval_id: "a_1", agent: "codex", command: "ls", complete: "yes" })).success).toBe(false);
+    const pendingEvent = (payload: Record<string, unknown>) => ({ event: "APPROVAL_PENDING", meta, payload: { approval_id: "a_1", agent: "claude", command: "x", prompt: "p", ...payload } });
+    expect(WireEventSchema.safeParse(pendingEvent({})).success).toBe(false);
+    expect(WireEventSchema.safeParse(pendingEvent({ complete: 1 })).success).toBe(false);
+    expect(WireEventSchema.safeParse(pendingEvent({ complete: false })).success).toBe(true);
   });
 });
 
@@ -146,7 +155,7 @@ describe("approval field bounds", () => {
   const pending = (overrides: Record<string, unknown>) => ({
     event: "APPROVAL_PENDING",
     meta,
-    payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?", ...overrides },
+    payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?", complete: true, ...overrides },
   });
 
   it("accepts command at 500 and prompt at 2000 chars, rejecting one more", () => {
