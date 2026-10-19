@@ -316,3 +316,76 @@ describe("MachineBridge approvals", () => {
     await bridge.stop();
   });
 });
+
+describe("MachineBridge approval hardening", () => {
+  const complete =
+    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
+  const script = `stty raw -echo; printf "${complete}"; got="$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "got=[%s]\\n" "$got"; sleep 5`;
+
+  async function setup(now: () => number) {
+    const sessions = new Map<string, HostedSession>();
+    const socket = new FakeSocket();
+    let bridge!: MachineBridge;
+    const id = "s_appr01";
+    const session = new HostedSession({
+      id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: "/tmp",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24,
+      onApproval: (event) => bridge.handleChange({ type: "approval", id, event }),
+    });
+    session.start();
+    cleanups.push(() => session.kill());
+    sessions.set(id, session);
+    bridge = new MachineBridge({ label: "M", socket, now, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
+    await bridge.start();
+    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
+    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
+    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    return { bridge, socket, session, id, pending };
+  }
+
+  it("holds phone prompts for 2000 ms after an approval clears", async () => {
+    let t = 1000;
+    const { bridge, socket, session, id, pending } = await setup(() => t);
+    session.deskWrite("\u001b"); // answered at the desk: first byte of the agent's read
+    await until(() => socket.sent.some((e) => e.event === "APPROVAL_CLEARED"));
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "" } });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(socket.terminal(id)).not.toContain("got=[");
+    t += 2000;
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "" } });
+    await until(() => socket.terminal(id).includes("got=[1b0d]"));
+    expect(pending.payload.approval_id).toBeTruthy();
+    await bridge.stop();
+  });
+
+  it("a desk answer then a late phone APPROVE with the old id writes nothing and clears nothing twice", async () => {
+    const { bridge, socket, session, id, pending } = await setup(() => 0);
+    session.deskWrite("\u001b");
+    await until(() => socket.sent.some((e) => e.event === "APPROVAL_CLEARED"));
+    const sentBefore = socket.sent.length;
+    expect(session.answerApproval(pending.payload.approval_id, "APPROVE")).toBe(false);
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: pending.payload.approval_id, decision: "APPROVE" } });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(socket.sent.filter((e) => e.event === "APPROVAL_CLEARED")).toHaveLength(1);
+    expect(socket.terminal(id)).not.toContain("got=[");
+    expect(socket.sent.slice(sentBefore).some((e) => e.event === "APPROVAL_CLEARED")).toBe(false);
+    await bridge.stop();
+  });
+
+  it("sends the full dialog again with every MACHINE_STATE while an approval is pending", async () => {
+    const { bridge, socket, id, pending } = await setup(() => 0);
+    const before = socket.sent.filter((e) => e.event === "APPROVAL_PENDING").length;
+    socket.receive({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "machine" }, payload: {} });
+    const state = socket.states().at(-1)!;
+    if (state.event !== "MACHINE_STATE") throw new Error("unreachable");
+    expect(state.payload.sessions[0]?.pending_approval?.approval_id).toBe(pending.payload.approval_id);
+    const again = socket.sent.filter((e) => e.event === "APPROVAL_PENDING");
+    expect(again).toHaveLength(before + 1);
+    const last = again.at(-1)!;
+    if (last.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    expect(last.meta.session_id).toBe(id);
+    expect(last.payload.prompt).toBe(pending.payload.prompt);
+    expect(last.payload.complete).toBe(true);
+    await bridge.stop();
+  });
+});

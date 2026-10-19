@@ -334,3 +334,49 @@ describe("HostedSession approvals", () => {
     expect(events.at(-1)).toMatchObject({ outcome: "ended" });
   });
 });
+
+describe("HostedSession desk input vs terminal reports", () => {
+  for (const [name, report] of [
+    ["focus-in", "\u001b[I"],
+    ["focus-out", "\u001b[O"],
+    ["SGR mouse", "\u001b[<0;10;5M"],
+    ["X10 mouse", "\u001b[M !!"],
+    ["cursor position report", "\u001b[24;80R"],
+    ["DA1 reply", "\u001b[?62;4c"],
+    ["DECRPM", "\u001b[?2004;2$y"],
+    ["kitty reply", "\u001b[?0u"],
+    ["XTVERSION", "\u001bP>|xterm(1)\u001b\\"],
+    ["OSC reply", "\u001b]11;rgb:0000/0000/0000\u0007"],
+  ] as const) {
+    it(`${name} from the desk terminal leaves the card pending but still reaches the agent`, async () => {
+      const events: ApprovalEvent[] = [];
+      const session = approvalSession("s_appr04", FAKE_CLAUDE, (e) => events.push(e));
+      session.start();
+      const observer = new RecordingClient();
+      session.observe(observer);
+      await observer.until(() => session.pendingApproval !== undefined);
+      session.deskWrite(report);
+      expect(session.pendingApproval).toBeDefined();
+      expect(events.map((e) => e.type)).toEqual(["pending"]);
+      session.deskWrite("1");
+      expect(session.pendingApproval).toBeUndefined();
+      expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
+      // Let the agent consume its input before teardown, or the kill races the PTY write queue.
+      await observer.until((c) => c.output().includes("key=["));
+      await new Promise((r) => setTimeout(r, 100));
+      session.kill();
+    });
+  }
+
+  it("a throwing detector never drops output", async () => {
+    const session = approvalSession("s_appr05", 'printf "hello\\n"; sleep 5', () => undefined);
+    session.start();
+    (session as unknown as { watcher: { observe(): void } }).watcher.observe = () => {
+      throw new Error("detector bug");
+    };
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until((c) => c.output().includes("hello"));
+    session.kill();
+  });
+});

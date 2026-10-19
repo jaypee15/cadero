@@ -1,7 +1,7 @@
 import type { AgentName } from "../intercept.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
-import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
+import { safeTruncate, stripTerminalReports, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
 
 export interface HostedClient {
@@ -86,11 +86,17 @@ export class HostedSession {
       onCleared: (id, outcome) => this.emitApproval({ type: "cleared", id, outcome }),
     });
     this.pty.onData((chunk) => {
+      if (this.exited) return;
       this.scrollback = safeTruncate(this.scrollback + chunk, HostedSession.SCROLLBACK_LIMIT);
       this.modes.push(chunk);
-      this.watcher?.observe(chunk);
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
       for (const observer of [...this.observers]) this.deliver(observer, { t: "output", data: chunk }, this.observers);
+      // After delivery: a detection bug must never drop output or throw out of node-pty.
+      try {
+        this.watcher?.observe(chunk);
+      } catch {
+        // no card is raised; the dialog is still on the desk screen
+      }
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
@@ -200,7 +206,8 @@ export class HostedSession {
 
   /** Desk keystrokes: while a dialog is open they answer it at the desk. */
   deskWrite(data: string): void {
-    this.watcher?.deskInput();
+    // Terminal reports (focus, mouse, query replies) are not a person answering.
+    if (stripTerminalReports(data).length > 0) this.watcher?.deskInput();
     this.write(data);
   }
 

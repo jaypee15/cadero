@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { WireEvent } from "@cadero/protocol";
 import type { HostedClient, HostedSession } from "./hostedSession.js";
+import type { PendingApproval } from "./approvals.js";
 import { sanitizePrompt } from "./promptText.js";
 import type { DaemonChange } from "./server.js";
 
@@ -21,7 +22,10 @@ export interface MachineBridgeOptions {
   source: SessionSource;
   socket: BridgeSocket;
   log?: (line: string) => void;
+  now?: () => number;
 }
+
+const PROMPT_HOLD_MS = 2000;
 
 /**
  * The daemon's one encrypted link to the phone: every hosted session is
@@ -32,6 +36,7 @@ export class MachineBridge {
   private readonly opts: MachineBridgeOptions;
   private readonly observers = new Map<string, HostedClient>();
   private stopped = false;
+  private readonly clearedAt = new Map<string, number>();
 
   constructor(opts: MachineBridgeOptions) {
     this.opts = opts;
@@ -63,18 +68,9 @@ export class MachineBridge {
     if (change.type === "approval") {
       const e = change.event;
       if (e.type === "pending") {
-        this.trySend({
-          event: "APPROVAL_PENDING",
-          meta: { session_id: change.id },
-          payload: {
-            approval_id: e.approval.id,
-            agent: e.approval.agent,
-            command: e.approval.command.slice(0, 500),
-            prompt: e.approval.prompt,
-            complete: e.approval.complete,
-          },
-        });
+        this.sendPending(change.id, e.approval);
       } else {
+        this.clearedAt.set(change.id, (this.opts.now ?? Date.now)());
         this.trySend({ event: "APPROVAL_CLEARED", meta: { session_id: change.id }, payload: { approval_id: e.id, outcome: e.outcome } });
       }
       return;
@@ -82,6 +78,20 @@ export class MachineBridge {
     if (change.type === "started") this.observe(change.session);
     if (change.type === "ended") this.observers.delete(change.id);
     this.sendState();
+  }
+
+  private sendPending(sessionId: string, approval: PendingApproval): void {
+    this.trySend({
+      event: "APPROVAL_PENDING",
+      meta: { session_id: sessionId },
+      payload: {
+        approval_id: approval.id,
+        agent: approval.agent,
+        command: approval.command.slice(0, 500),
+        prompt: approval.prompt,
+        complete: approval.complete,
+      },
+    });
   }
 
   sendState(): void {
@@ -110,6 +120,10 @@ export class MachineBridge {
         })),
       },
     });
+    // A phone that (re)connects gets the full dialog, not just the summary.
+    for (const s of this.opts.source.listSessions()) {
+      if (s.pendingApproval) this.sendPending(s.id, s.pendingApproval);
+    }
   }
 
   private observe(session: HostedSession): void {
@@ -159,6 +173,8 @@ export class MachineBridge {
       case "EXECUTE_AGENT_PROMPT":
         // A prompt typed into an open dialog would answer it.
         if (session.pendingApproval) return;
+        // Right after a dialog closes, a prompt's Enter or digit could answer the next one.
+        if ((this.opts.now ?? Date.now)() - (this.clearedAt.get(session.id) ?? -Infinity) < PROMPT_HOLD_MS) return;
         // Same write as `cadero start`: prompt text into the agent's input, then Enter.
         session.write(`${sanitizePrompt(event.payload.prompt)}\r`);
         return;

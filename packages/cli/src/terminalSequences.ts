@@ -124,3 +124,24 @@ export function safeTruncate(text: string, limit: number): string {
   }
   return text.slice(cut);
 }
+
+/**
+ * Automatic replies and reports the desk terminal sends on its own (focus,
+ * mouse, answers to the agent's queries). They are not a person answering a
+ * dialog, so they must not count as desk input.
+ */
+const TERMINAL_REPORTS: RegExp[] = [
+  /\x1b\[[IO]/g, // focus in/out
+  /\x1b\[<\d+;\d+;\d+[Mm]/g, // SGR mouse
+  /\x1b\[M[\s\S]{3}/g, // X10 mouse
+  /\x1b\[\d+;\d+R/g, // cursor position report
+  /\x1b\[[?>][\d;]*c/g, // DA1/DA2 replies
+  /\x1b\[\?\d+;\d+\$y/g, // DECRPM
+  /\x1b\[\?\d+u/g, // kitty keyboard query reply
+  /\x1bP[\s\S]*?\x1b\\/g, // DCS replies (XTVERSION)
+  /\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, // OSC replies
+];
+
+export function stripTerminalReports(data: string): string {
+  return stripAll(data, TERMINAL_REPORTS);
+}
