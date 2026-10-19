@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { findIntercept, isSafeCommand, type AgentName } from "../intercept.js";
+import { findIntercept, type AgentName } from "../intercept.js";
 
 export interface PendingApproval {
   id: string;
@@ -16,7 +16,6 @@ export const DENY_INPUT: Record<AgentName, string> = { claude: "\u001b", opencod
 export interface ApprovalWatcherOptions {
   agent: AgentName;
   write(data: string): void;
-  safeCommands?: string[];
   onPending(approval: PendingApproval): void;
   onCleared(id: string, outcome: ApprovalOutcome): void;
   newId?: () => string;
@@ -88,13 +87,8 @@ export class ApprovalWatcher {
     }
     this.window = "";
     const approveInput = hit.approveInput ?? "\r";
-    // Only a command pinned to a single dialog line may skip the phone.
-    if (hit.exact && isSafeCommand(hit.command, this.opts.safeCommands ?? [])) {
-      this.lastKey = key;
-      this.quietUntil = now + (this.opts.quietMs ?? 1000);
-      void writeKeys(this.opts.write, approveInput);
-      return;
-    }
+    // No auto-approval: screen-scraped command text cannot be trusted to equal
+    // what the agent will run, so every dialog is shown to the user.
     const id = this.opts.newId?.() ?? `a_${randomBytes(4).toString("hex")}`;
     this.pending = { id, agent: this.opts.agent, command: hit.command, prompt: hit.prompt, approveInput, key };
     this.opts.onPending(this.current!);

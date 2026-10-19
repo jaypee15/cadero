@@ -1,6 +1,6 @@
 import type { WireEvent } from "@cadero/protocol";
 import { createPtySession, type PtySession } from "./pty.js";
-import { findIntercept, isSafeCommand, type AgentName } from "./intercept.js";
+import { findIntercept, type AgentName } from "./intercept.js";
 
 /** Spec §6: an intercept with no mobile response is denied after 15 minutes. */
 export const INTERCEPT_TIMEOUT_MS = 900000;
@@ -106,13 +106,8 @@ export class AgentSession {
       this.recent = "";
       this.lineBuffer = "";
       this.prevLine = "";
-      // Only a command pinned to one dialog line may skip the phone: a looser
-      // extraction can hide a second, unsafe command line.
-      if (hit.exact && isSafeCommand(hit.command, this.opts.config.safeCommands)) {
-        void this.writeApproval(hit.approveInput ?? this.opts.autoApproveText ?? "y\r");
-        this.sendTerminal(unforwarded);
-        return;
-      }
+      // Never auto-approve: screen-scraped command text cannot be trusted to
+      // equal what the agent will run, so every dialog goes to the phone.
       this.pending = { command: hit.command, approveInput: hit.approveInput };
       this.armInterceptTimers();
       if (unforwarded.length > 0) this.sendTerminal(unforwarded);

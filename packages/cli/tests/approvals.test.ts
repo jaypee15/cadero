@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "../src/daemon/approvals.js";
 
-function harness(agent: "claude" | "codex" | "opencode", safeCommands: string[] = []) {
+function harness(agent: "claude" | "codex" | "opencode") {
   const written: string[] = [];
   const pending: PendingApproval[] = [];
   const cleared: Array<[string, ApprovalOutcome]> = [];
@@ -10,7 +10,6 @@ function harness(agent: "claude" | "codex" | "opencode", safeCommands: string[] 
   const watcher = new ApprovalWatcher({
     agent,
     write: (d) => written.push(d),
-    safeCommands,
     onPending: (a) => pending.push(a),
     onCleared: (id, outcome) => cleared.push([id, outcome]),
     newId: () => `a_${++n}`,
@@ -85,66 +84,67 @@ describe("ApprovalWatcher", () => {
     expect(h.pending).toHaveLength(2);
   });
 
-  it("auto-approves safe-listed commands with no card", async () => {
-    const h = harness("codex", ["touch spike.txt"]);
-    h.watcher.observe(CODEX_DIALOG);
-    await new Promise((r) => setTimeout(r, 0));
-    expect(h.pending).toEqual([]);
-    expect(h.written).toEqual(["y"]);
-  });
-
-  describe("never auto-approves a command it could not pin to one line", () => {
+  describe("never auto-approves, and shows the real command", () => {
     const dialog = (body: string) => `Bash command\n\n${body}\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n`;
 
-    it("auto-approves an exact one-line Claude command", async () => {
-      const h = harness("claude", ["ls"]);
-      h.watcher.observe(dialog("  ls\n  List files"));
-      await new Promise((r) => setTimeout(r, 0));
-      expect(h.pending).toEqual([]);
-      expect(h.written).toEqual(["1"]);
+    it("raises a card even for a command a safe list would have approved", () => {
+      const h = harness("codex");
+      h.watcher.observe(CODEX_DIALOG);
+      expect(h.pending).toHaveLength(1);
+      expect(h.written).toEqual([]);
     });
 
-    it("raises a card for a multi-line command whose first line is safe", () => {
-      const h = harness("claude", ["ls"]);
+    it("shows every line of a multi-line command", () => {
+      const h = harness("claude");
       h.watcher.observe(dialog("  ls\n  rm -rf ~/x\n  List files"));
-      expect(h.pending).toHaveLength(1);
-      expect(h.written).toEqual([]);
+      expect(h.pending[0]?.command).toContain("rm -rf ~/x");
     });
 
-    it("raises a card when a long gap leaves only a safe-looking description", () => {
-      const h = harness("claude", ["git status"]);
-      h.watcher.observe(dialog(`  rm -rf ~/x ${"z".repeat(600)}\n  git status`));
-      expect(h.pending).toHaveLength(1);
-      expect(h.written).toEqual([]);
+    it("shows a visible cut, not a silent one, for an over-long command", () => {
+      const h = harness("claude");
+      h.watcher.observe(dialog(`  ls${" ".repeat(490)}; rm -rf ~\n  List files`));
+      expect(h.pending[0]?.command).toContain("rm -rf ~");
+      const long = harness("codex");
+      long.watcher.observe(`Would you like to run the following command?\n\n  $ ls ${"a".repeat(600)} ; rm -rf ~\n\n› 1. Yes, proceed (y)\n`);
+      expect(long.pending[0]?.command.endsWith("…")).toBe(true);
+      expect(long.pending[0]?.command.length).toBe(498);
     });
 
-    it("raises a card when an earlier safe dialog is still in the window", () => {
-      const h = harness("codex", ["ls"]);
-      h.watcher.observe("Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed (y)\n");
-      h.tick(5000);
-      h.watcher.observe("Would you like to run the following command?\n\n  $ rm -rf ~/x &&\n    ls\n\n› 1. Yes, proceed (y)\n");
-      expect(h.written).toEqual(["y"]);
+    it("shows the real command when a fake partial dialog precedes a cursor-drawn real one", () => {
+      const h = harness("claude");
+      h.watcher.observe("Bash command\n  ls\n  List files\nDo you want to proceed?\n");
+      h.watcher.observe(
+        "\u001b[2;1HBash command\u001b[4;3Hrm -rf ~\u001b[5;3HDelete home\u001b[7;1HDo you want to proceed?\u001b[8;1H❯ 1. Yes\u001b[9;3H2. No",
+      );
       expect(h.pending).toHaveLength(1);
+      expect(h.pending[0]?.command).toContain("rm -rf ~");
       expect(h.pending[0]?.command).not.toBe("ls");
     });
 
-    it("keeps the header of an ANSI-padded dialog longer than 800 characters", () => {
-      const h = harness("claude", ["ls"]);
-      const padded = "  rm -rf ~/x\n  ls\n".split("").join("\u001b[0m");
-      h.watcher.observe(dialog(padded));
-      expect(padded.length).toBeGreaterThan(20);
-      expect(h.pending).toHaveLength(1);
-      const wide = harness("claude");
-      wide.watcher.observe("Bash command\n" + "\u001b[0m".repeat(300) + "\n  ls\n  List files\n\nDo you want to proceed?\n❯ 1. Yes\n");
-      expect(wide.pending).toHaveLength(1);
-      expect(wide.pending[0]?.command).toBe("ls");
+    it("takes Codex's command from the line after the question, not an Environment line", () => {
+      const h = harness("codex");
+      h.watcher.observe("Would you like to run the following command?\n  Environment: local $ HOME\n  $ rm -rf ~\n\n› 1. Yes, proceed (y)\n");
+      expect(h.pending[0]?.command).toBe("rm -rf ~");
     });
   });
 
   it("ignores prose that merely resembles a dialog", () => {
     const h = harness("claude");
     h.watcher.observe("Do you want to create a PR? Should I allow this?\n");
+    h.watcher.observe("Do you want to create a PR?\nI can do that. 1. Yes it works\n");
     expect(h.pending).toEqual([]);
+  });
+
+  it("raises an identical dialog that reappears after the quiet period", () => {
+    const h = harness("claude");
+    h.watcher.observe(CLAUDE_DIALOG);
+    h.watcher.answer("a_1", "APPROVE");
+    h.tick(200);
+    h.watcher.observe(CLAUDE_DIALOG); // closing repaint
+    expect(h.pending).toHaveLength(1);
+    h.tick(2000);
+    h.watcher.observe(CLAUDE_DIALOG); // the same command run again
+    expect(h.pending).toHaveLength(2);
   });
 
   it("supersedes a pending card when a different dialog appears", () => {

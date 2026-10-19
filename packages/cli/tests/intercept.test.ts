@@ -91,36 +91,24 @@ it("detects Claude's file dialogs and Codex's command dialog with explicit appro
   expect(codex).toMatchObject({ command: "ls -la", approveInput: "y" });
 });
 
-describe("exact (one-line) command detection", () => {
+describe("command fidelity", () => {
   const bash = (body: string) => `Bash command\n\n${body}\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n`;
 
-  it("marks a one-command-line Bash dialog exact", () => {
-    const hit = findIntercept("claude", bash("  ls\n  List files"));
-    expect(hit).toMatchObject({ command: "ls", exact: true, approveInput: "1" });
+  it("extracts the Bash command lines", () => {
+    expect(findIntercept("claude", bash("  ls\n  List files"))).toMatchObject({ approveInput: "1" });
+    expect(findIntercept("claude", bash("  ls\n  rm -rf ~/x\n  List files"))?.command).toContain("rm -rf ~/x");
   });
 
-  it("does not mark a multi-line command exact", () => {
-    const hit = findIntercept("claude", bash("  ls\n  rm -rf ~/x\n  List files"));
-    expect(hit?.exact).toBeFalsy();
-  });
-
-  it("does not mark a dialog with a long gap exact, even if the description is safe-looking", () => {
-    const hit = findIntercept("claude", bash(`  ls\n${"  x".repeat(1)}\n${"y".repeat(450)}\n  git status`));
-    expect(hit?.exact).toBeFalsy();
-  });
-
-  it("is not fooled by an earlier printed dialog", () => {
+  it("keeps the newest dialog when an earlier one is still in the window", () => {
     const earlier = bash("  ls\n  List files");
-    const later = bash("  ls\n  rm -rf ~/x\n  List files");
-    expect(findIntercept("claude", earlier + later)?.exact).toBeFalsy();
-    const codexEarlier = "Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed (y)\n";
-    const codexLater = "Would you like to run the following command?\n\n  $ rm -rf ~/x &&\n    ls\n\n› 1. Yes, proceed (y)\n";
-    expect(findIntercept("codex", codexEarlier)?.exact).toBe(true);
-    expect(findIntercept("codex", codexEarlier + codexLater)?.exact).toBeFalsy();
+    const later = bash("  rm -rf ~/x\n  Delete");
+    expect(findIntercept("claude", earlier + later)?.command).toContain("rm -rf ~/x");
+    expect(findIntercept("claude", earlier + later)?.command).not.toContain("ls");
   });
 
-  it("does not mark the generic line-before fallback exact", () => {
-    expect(detectIntercept("claude", "git status\nDo you want to proceed? [y/N]")?.exact).toBeFalsy();
+  it("marks an over-long command with an ellipsis", () => {
+    const hit = findIntercept("claude", bash(`  ls ${"a".repeat(600)}\n  d`));
+    expect(hit?.command.endsWith("…")).toBe(true);
   });
 });
 
@@ -130,5 +118,6 @@ describe("dialogs need their option lines", () => {
     expect(findIntercept("claude", "Should I allow this?\n")).toBeNull();
     expect(findIntercept("claude", "Allow me to explain?\n")).toBeNull();
     expect(findIntercept("codex", "Would you like to run the following command?")).toBeNull();
+    expect(findIntercept("claude", "Do you want to create a PR?\nSure. 1. Yes please\n")).toBeNull();
   });
 });

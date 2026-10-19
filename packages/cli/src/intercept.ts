@@ -15,38 +15,39 @@ interface PatternDefinition {
    */
   commandPattern?: RegExp;
   /**
-   * True only for patterns whose structure pins the command region to exactly
-   * one line of the dialog. Only exact hits may ever be auto-approved from a
-   * safe list: anything looser could be hiding a second command line.
+   * Dialog patterns (anchored on the dialog's own option line) compete by
+   * position: the one ending last in the text wins, so a printed fake or an
+   * earlier dialog never shadows the one on screen now.
    */
-  exact?: boolean;
+  dialog?: boolean;
 }
 
 const CLAUDE_PATTERNS: PatternDefinition[] = [
   {
-    // The Bash dialog: header, ONE command line, ONE description line, the
-    // question, then its "1. Yes" option. Any other shape (a multi-line or
-    // wrapped command) fails to match here and falls to the loose pattern
-    // below, which never auto-approves.
+    // The Bash dialog: header, command lines, description, the question, then
+    // its "1. Yes" option. The command shown on the card is everything between
+    // the header and the question, so nothing is silently dropped. The tempered
+    // dot keeps the match on the LAST header before the question.
     pattern:
-      /Bash command[ \t]*\n(?:[ \t]*\n)*[ \t]*\S[^\n]*\n[ \t]*\S[^\n]*\n(?:[ \t]*\n)*[ \t]*Do you want to proceed\?[^\n]*\n(?:[ \t]*\n)*[^\n]*\b1\.\s*Yes/i,
-    commandPattern: /Bash command\s+([^\n]+)/i,
+      /Bash command[ \t]*\n(?:(?!Bash command)[\s\S]){0,2000}?Do you want to proceed\?[^\n]*\n(?:(?!Bash command)[\s\S]){0,300}?^[ \t]*[❯›>]?[ \t]*1\.[ \t]*Yes/im,
+    commandPattern: /Bash command[ \t]*\n([\s\S]*?)\n[ \t]*Do you want to proceed\?/i,
     approveInput: "1",
-    exact: true,
+    dialog: true,
   },
-  // Bash and file dialogs ("Do you want to create a.txt?"). The option line is
-  // required so prose with the same words is not mistaken for a dialog. "1"
+  // File dialogs ("Do you want to create a.txt?"). The option line must start
+  // a line so prose with the same words is not mistaken for a dialog. "1"
   // selects option 1 "Yes" directly (spike 2026-10-12), unlike Enter, which
   // follows a highlight that could have moved.
   {
-    pattern: /Do you want to (make|proceed|run|execute|create|edit|write|delete)[^\n?]*\?[^\n]*[\s\S]{0,300}?\b1\.\s*Yes/i,
+    pattern: /Do you want to (make|proceed|run|execute|create|edit|write|delete)[^\n?]*\?[^\n]*\n[\s\S]{0,300}?^[ \t]*[❯›>]?[ \t]*1\.[ \t]*Yes/im,
     approveInput: "1",
+    dialog: true,
   },
   // Text-style confirmations ("Do you want to proceed? [y/N]") take "y\r".
   { pattern: /Do you want to (make|proceed|run|execute|create|edit|write|delete)[^\n?]*\?[^\n]*\[(y\/N|Y\/n|yes\/no)\]\s*$/i },
   { pattern: /\[(y\/N|Y\/n|yes\/no)\]\s*$/i },
   { pattern: /Press Enter to continue[^\n]*/i },
-  { pattern: /\bAllow[^\n?]*\?[^\n]*[\s\S]{0,300}?\b1\.\s*Yes/i, approveInput: "1" },
+  { pattern: /\bAllow[^\n?]*\?[^\n]*\n[\s\S]{0,300}?^[ \t]*[❯›>]?[ \t]*1\.[ \t]*Yes/im, approveInput: "1", dialog: true },
   {
     // Claude Code's first-run workspace trust dialog is a selection list with
     // "❯ No, exit" preselected. Approval is arrow-down (to "Yes, I trust this
@@ -70,9 +71,10 @@ const OPENCODE_PATTERNS: PatternDefinition[] = [
     // $ <cmd>" with Allow once (preselected, white) / Allow always / Reject
     // and "enter = confirm" — Enter accepts "Allow once". The command is
     // extracted from the dialog's "$ <cmd>" line.
-    pattern: /Permission required[\s\S]{0,400}Allow once/i,
-    commandPattern: /\$\s+([^\n]+)/,
+    pattern: /Permission required(?:(?!Permission required)[\s\S]){0,400}?^[ \t]*[^\w\s]?[ \t]*Allow once/im,
+    commandPattern: /^[ \t]*\$[ \t]+([^\n]+)/m,
     approveInput: "\r",
+    dialog: true,
   },
 ];
 
@@ -80,19 +82,15 @@ const CODEX_PATTERNS: PatternDefinition[] = [
   {
     // Codex's command approval (spike 2026-10-12, 0.148.0): "Would you like to
     // run the following command?" … "$ <cmd>" … "› 1. Yes, proceed (y)".
-    // "y" approves once; Esc declines. Exact form: the "$ <cmd>" line is the
-    // only line between the question (and an optional Environment line) and
-    // the option, so a wrapped command is not exact.
+    // "y" approves once; Esc declines. The command is the "$" line right after
+    // the question (an Environment line may sit between), with any wrapped
+    // continuation lines up to the blank line or the option.
     pattern:
-      /Would you like to run the following command\?[^\n]*\n(?:[ \t]*(?:Environment:[^\n]*)?\n)*[ \t]*\$[ \t]+[^\n]+\n(?:[ \t]*\n)*[ \t]*[›>]?\s*1\.\s*Yes, proceed/i,
-    commandPattern: /\$\s+([^\n]+)/,
+      /Would you like to run the following command\?(?:(?!Would you like to run)[\s\S]){0,1500}?^[ \t]*[›>]?[ \t]*1\.[ \t]*Yes, proceed/im,
+    commandPattern:
+      /\?[^\n]*\n(?:[ \t]*Environment:[^\n]*\n|[ \t]*\n)*[ \t]*\$[ \t]+([\s\S]*?)\n(?:[ \t]*\n|[ \t]*[›>]?[ \t]*1\.)/,
     approveInput: "y",
-    exact: true,
-  },
-  {
-    pattern: /Would you like to run the following command\?[\s\S]{0,400}?Yes, proceed/i,
-    commandPattern: /\$\s+([^\n]+)/,
-    approveInput: "y",
+    dialog: true,
   },
   {
     // Codex's first-run directory trust dialog (probe-verified 0.148.0):
@@ -115,12 +113,21 @@ export interface InterceptHit {
   command: string;
   /** Keystrokes that accept this prompt (defaults to the approval string). */
   approveInput?: string;
-  /** The command was pinned to a single dialog line: the only hits a safe list may auto-approve. */
-  exact?: boolean;
 }
 
 function trim500(value: string): string {
   return value.trim().slice(0, 500);
+}
+
+/** Lines trimmed; beyond 500 characters the cut is visible, never silent. */
+function cardText(value: string): string {
+  const text = value
+    .split("\n")
+    // Runs of blanks collapse so padding cannot push the tail out of view.
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join("\n");
+  return text.length > 500 ? `${text.slice(0, 497)}…` : text;
 }
 
 function extractCommand(chunk: string, promptStartIndex: number): string {
@@ -147,14 +154,15 @@ export function findIntercept(
   // view: cursor movements become the spaces they visually imply, other
   // escapes are dropped.
   const normalized = text
+    // Absolute cursor positioning starts a new screen row.
+    .replace(/\x1b\[[0-9;]*[Hf]/g, "\n")
     .replace(/\x1b\[[0-9;]*[ABCDG]/g, " ")
     .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
     .replace(/\r\n/g, "\n");
-  // Each pattern contributes its LAST match (the dialog on screen now, not an
-  // earlier one still in the window). Patterns win in list order, except that
-  // an exact pattern is skipped when another pattern matched later in the
-  // text: that later text may be a newer, differently shaped dialog.
+  // Each pattern contributes its LAST match. Option-anchored dialog patterns
+  // compete by where they end (the newest wins; ties go to list order);
+  // otherwise the first matching pattern in list order is used.
   const candidates: Array<{ def: PatternDefinition; match: RegExpMatchArray; end: number }> = [];
   for (const def of patterns) {
     const global = new RegExp(def.pattern.source, def.pattern.flags.replace("g", "") + "g");
@@ -162,20 +170,19 @@ export function findIntercept(
     for (const m of normalized.matchAll(global)) last = m;
     if (last && last.index !== undefined) candidates.push({ def, match: last, end: last.index + last[0].length });
   }
-  const best = candidates.find((c) => !c.def.exact || !candidates.some((o) => o.end > c.end));
+  let best: (typeof candidates)[number] | undefined;
+  for (const c of candidates.filter((c) => c.def.dialog)) {
+    if (!best || c.end > best.end) best = c;
+  }
+  best ??= candidates[0];
   if (!best) return null;
   const { def, match } = best;
   const prompt = trim500(match[0]);
-  const extracted = def.commandPattern ? prompt.match(def.commandPattern)?.[1] : undefined;
-  const fromPattern = trim500(extracted ?? "");
+  // Extract from the UNTRUNCATED match so a long command cannot hide its tail.
+  const extracted = def.commandPattern ? match[0].match(def.commandPattern)?.[1] : undefined;
+  const fromPattern = extracted ? cardText(extracted) : "";
   const command = fromPattern || extractCommand(normalized, match.index!) || prompt;
-  return {
-    prompt,
-    command,
-    approveInput: def.approveInput,
-    exact: def.exact === true && fromPattern.length > 0,
-    end: best.end,
-  };
+  return { prompt, command, approveInput: def.approveInput, end: best.end };
 }
 
 export function detectIntercept(
@@ -184,7 +191,7 @@ export function detectIntercept(
 ): InterceptHit | null {
   const hit = findIntercept(agent, chunk);
   if (!hit) return null;
-  return { prompt: hit.prompt, command: hit.command, approveInput: hit.approveInput, exact: hit.exact };
+  return { prompt: hit.prompt, command: hit.command, approveInput: hit.approveInput };
 }
 
 export function isSafeCommand(command: string, safeCommands: string[]): boolean {

@@ -104,12 +104,11 @@ describe("AgentSession", () => {
     session.stop();
   });
 
-  it("intercepts a confirmation and auto-approves safe commands", async () => {
+  it("still raises INTERCEPT_REQUIRED for a safe-listed command (no auto-approval)", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
     const agent = stubAgent(
       dir,
-      // A safe-listed command is auto-approved only from Claude's exact
-      // one-command-line dialog, never from a loosely extracted command.
+      // Screen-scraped text is never trusted enough to auto-approve.
       'printf "Bash command\\n\\n  npm test\\n  Run the tests\\n\\nDo you want to proceed?\\n> 1. Yes\\n  2. No\\n"; read -n 1; printf " done"',
     );
     const socket = new FakeSocket();
@@ -123,13 +122,8 @@ describe("AgentSession", () => {
       config: { safeCommands: ["npm test"] },
     });
     session.start();
-    await socket.until((sent) => socket.joined().includes(" done"));
-    // The intercept hit was safe-listed: no INTERCEPT_REQUIRED went out,
-    // the approval keystroke was written straight into the PTY, and the
-    // post-approval output arrives.
-    expect(socket.sent.some((e) => e.event === "INTERCEPT_REQUIRED")).toBe(false);
-    const chunks = socket.joined();
-    expect(chunks).toContain(" done");
+    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
+    expect(socket.joined()).not.toContain(" done");
     session.stop();
   });
 
