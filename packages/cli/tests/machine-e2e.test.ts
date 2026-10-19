@@ -234,6 +234,10 @@ describe("phone approvals end to end", () => {
     const id = daemon.server.listSessions()[0]!.id;
     await until(() => daemon.server.getSession(id)?.pendingApproval !== undefined, "dialog pending on the daemon");
     const { phone, phoneEvents } = await s.connectPhone();
+    // The daemon's relay join can still be in flight here; the relay then flushes the
+    // pushes it queued (states from before the dialog, the dialog's own APPROVAL_PENDING)
+    // to this phone ahead of the answer to its request. Any of those may be what arrives
+    // first, so nothing received before the card is read as the state.
     await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
     await until(() => phoneEvents.some((e) => e.event === "APPROVAL_PENDING"), "approval reaches the late phone");
     const pending = phoneEvents.find((e) => e.event === "APPROVAL_PENDING");
@@ -242,9 +246,18 @@ describe("phone approvals end to end", () => {
     expect(pending.payload).toMatchObject({ agent: "claude", complete: true });
     expect(pending.payload.command).toContain("touch spike.txt");
     expect(pending.payload.prompt).toContain("touch spike.txt");
-    const state = lastState(phoneEvents);
+    // Asked after the card arrived, the answer is causally after the approval existed:
+    // its state must list it and the card must be re-sent with it.
+    const afterCard = phoneEvents.length;
+    await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
+    await until(() => lastState(phoneEvents.slice(afterCard)) !== undefined, "state answering the request after the card");
+    const state = lastState(phoneEvents.slice(afterCard));
     if (state?.event !== "MACHINE_STATE") throw new Error("no state");
     expect(state.payload.sessions[0]?.pending_approval).toMatchObject({ approval_id: pending.payload.approval_id, complete: true });
+    await until(
+      () => phoneEvents.slice(afterCard).some((e) => e.event === "APPROVAL_PENDING" && e.payload.approval_id === pending.payload.approval_id),
+      "card re-sent with the requested state",
+    );
     const sync = async () => {
       const states = () => phoneEvents.filter((e) => e.event === "MACHINE_STATE").length;
       const before = states();
