@@ -42,6 +42,9 @@ export function CaderoApp({
     activeMachine?.sessions.find((s) => s.id === machineSnap.active!.sessionId) ?? null;
   const machineMode = activeMachineSession !== null;
   const machineApproval = activeMachineSession?.approval ?? null;
+  // The approval whose card the user minimized to look at the terminal. Per
+  // id, so a new dialog always shows its card; minimizing never answers.
+  const [minimizedApproval, setMinimizedApproval] = useState<string | null>(null);
   const active =
     snapshot.sessions.find((s) => s.roomId === snapshot.activeId) ?? null;
   const activePhase = active?.phase ?? "need-pairing";
@@ -201,10 +204,10 @@ export function CaderoApp({
   );
 
   const decideMachine = useCallback(
-    async (decision: "APPROVE" | "DENY") => {
+    async (decision: "APPROVE" | "DENY", approvalId: string) => {
       setResolving(true);
       try {
-        await machineStore.answerApproval(decision);
+        await machineStore.answerApproval(decision, approvalId);
       } finally {
         setResolving(false);
       }
@@ -407,7 +410,13 @@ export function CaderoApp({
               Machines
             </button>
             {machineMode && (
-              <span className="whitespace-nowrap rounded-lg bg-surface-3 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line">
+              <button
+                type="button"
+                data-testid="session-chip"
+                // Brings a minimized approval card back.
+                onClick={() => setMinimizedApproval(null)}
+                className="whitespace-nowrap rounded-lg bg-surface-3 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line"
+              >
                 {activeMachineSession!.title} · {activeMachine!.label}
                 {machineApproval && (
                   <span
@@ -416,7 +425,7 @@ export function CaderoApp({
                     className="ml-1.5 inline-block h-2 w-2 rounded-full bg-amber-400"
                   />
                 )}
-              </span>
+              </button>
             )}
             {snapshot.sessions.map((s) => (
               <div key={s.roomId} className="flex items-center">
@@ -508,13 +517,14 @@ export function CaderoApp({
               onDecision={(d) => void decide(d)}
             />
           )}
-          {machineMode && machineApproval && (
+          {machineMode && machineApproval && minimizedApproval !== machineApproval.id && (
             <ApprovalCard
               key={machineApproval.id}
               approval={machineApproval}
               // Offline the answer could not be delivered: keep the card visible but inert.
               busy={resolving || machinePhase !== "live"}
-              onDecision={(d) => void decideMachine(d)}
+              onDecision={(d, id) => void decideMachine(d, id)}
+              onMinimize={() => setMinimizedApproval(machineApproval.id)}
             />
           )}
         </div>
@@ -540,6 +550,8 @@ export function CaderoApp({
           onOpen={(target) => {
             machineStore.setActive(target);
             setMachinesOpen(false);
+            // Opening a session (e.g. from its "needs approval" badge) shows its card.
+            setMinimizedApproval(null);
           }}
           onRemove={(roomId) => void machineStore.removeMachine(roomId)}
           onPair={() => setPairingOpen(true)}

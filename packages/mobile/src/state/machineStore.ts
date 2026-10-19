@@ -86,10 +86,12 @@ export interface MachineStore {
   sendResize(): void;
   sendPrompt(prompt: string): Promise<void>;
   /**
-   * Answers the active session's pending approval. APPROVE is refused unless
-   * canApprove(); DENY is always allowed while one is pending.
+   * Answers the active session's pending approval, only when it is still the
+   * card the user saw (`expectedId`) and no answer is already in flight.
+   * APPROVE is refused unless canApprove(); DENY is always allowed while one
+   * is pending.
    */
-  answerApproval(decision: "APPROVE" | "DENY"): Promise<void>;
+  answerApproval(decision: "APPROVE" | "DENY", expectedId: string): Promise<void>;
 }
 
 const REJECTED_REASON = "This machine's pairing is no longer valid — run `cadero pair` on it and scan again.";
@@ -122,6 +124,8 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
   let sink: TerminalSink | null = null;
   let snapshot: MachineSnapshot = { machines: [], active: null };
   let restoring: Promise<void> | null = null;
+  // One answer at a time: a double tap must not send twice.
+  let answering = false;
 
   function commit(): void {
     snapshot = {
@@ -222,13 +226,16 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       }
       const p = s.pending_approval;
       // Keep a dialog already received only while it is the same approval.
+      // `complete` describes a dialog text, so only the APPROVAL_PENDING that
+      // carried that text can set it; the state can only lower it.
+      const same = p && known?.approval && known.approval.id === p.approval_id ? known.approval : null;
       const approval: MachineApproval | null = p
         ? {
             id: p.approval_id,
             agent: p.agent,
             command: p.command,
-            prompt: known?.approval?.id === p.approval_id ? known.approval.prompt : null,
-            complete: p.complete,
+            prompt: same?.prompt ?? null,
+            complete: (same?.complete ?? false) && p.complete,
           }
         : null;
       rt.sessions.set(s.id, {
@@ -528,19 +535,27 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         payload: { prompt },
       });
     },
-    async answerApproval(decision) {
-      if (!active) return;
+    async answerApproval(decision, expectedId) {
+      if (!active || answering) return;
       const rt = runtimes.get(active.roomId);
       const session = rt?.sessions.get(active.sessionId);
       if (!rt || !session || session.ended || !session.approval || rt.phase !== "online" || !rt.socket) return;
+      // The card may have been replaced between the tap and now: answer only
+      // the dialog the user was looking at.
+      if (session.approval.id !== expectedId) return;
       // Never approve a dialog the user could not read in full (Deny is safe).
       if (decision === "APPROVE" && !canApprove(session.approval)) return;
       const approvalId = session.approval.id;
-      await rt.socket.send({
-        event: "ANSWER_APPROVAL",
-        meta: { session_id: session.id },
-        payload: { approval_id: approvalId, decision },
-      });
+      answering = true;
+      try {
+        await rt.socket.send({
+          event: "ANSWER_APPROVAL",
+          meta: { session_id: session.id },
+          payload: { approval_id: approvalId, decision },
+        });
+      } finally {
+        answering = false;
+      }
       // The daemon's APPROVAL_CLEARED confirms; clear now so the card goes
       // away at once, unless a newer approval replaced it meanwhile.
       if (session.approval?.id === approvalId) {

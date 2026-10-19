@@ -329,7 +329,7 @@ describe("machines flow", () => {
 
 describe("machine approval cards", () => {
   const DIALOG = "Bash command\n\n  rm -rf build && touch x\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
-  const WARNING = "Couldn't read the whole dialog — check your desk or the Terminal tab.";
+  const WARNING = "Couldn't read the whole dialog — tap View terminal or check your desk.";
 
   function pendingEvent(id: string, complete = true): WireEvent {
     return {
@@ -421,7 +421,10 @@ describe("machine approval cards", () => {
     expect(promptInput().disabled).toBe(true);
 
     deliver(socket, pendingEvent("a_3"));
-    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const approve = (await screen.findByRole("button", { name: "Approve" })) as HTMLButtonElement;
+    // Approve arms only after a short delay, so a tap meant for Deny cannot land on it.
+    await waitFor(() => expect(approve.disabled).toBe(false), { timeout: 2000 });
+    fireEvent.click(approve);
     expect(screen.queryByText(WARNING)).toBeNull();
     await waitFor(() =>
       expect(sentFor(socket, "ANSWER_APPROVAL").map((e) => e.payload)).toEqual([
@@ -429,6 +432,65 @@ describe("machine approval cards", () => {
       ]),
     );
     await waitFor(() => expect(card()).toBeNull());
+  });
+
+  it("View terminal minimizes the card without answering; the session chip reopens it", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, pendingEvent("a_5"));
+    await screen.findByTestId("approval-card");
+    fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
+    await waitFor(() => expect(card()).toBeNull());
+    // Still pending: the dot stays, prompts stay blocked, nothing was answered.
+    expect(screen.getByLabelText("pending approval")).toBeDefined();
+    expect(promptInput().disabled).toBe(true);
+    expect(sentFor(socket, "ANSWER_APPROVAL")).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId("session-chip"));
+    expect(await screen.findByTestId("approval-card")).toBeDefined();
+    expect(sentFor(socket, "ANSWER_APPROVAL")).toHaveLength(0);
+  });
+
+  it("opening the session from the Machines panel reopens a minimized card", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, pendingEvent("a_6"));
+    await screen.findByTestId("approval-card");
+    fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
+    await waitFor(() => expect(card()).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Machines" }));
+    fireEvent.click(await screen.findByText("needs approval"));
+    expect(await screen.findByTestId("approval-card")).toBeDefined();
+    expect(sentFor(socket, "ANSWER_APPROVAL")).toHaveLength(0);
+  });
+
+  it("a new dialog shows its card even while the previous one was minimized", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, pendingEvent("a_7"));
+    await screen.findByTestId("approval-card");
+    fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
+    await waitFor(() => expect(card()).toBeNull());
+    deliver(socket, pendingEvent("a_8"));
+    expect(await screen.findByTestId("approval-card")).toBeDefined();
+  });
+
+  it("an answer names the card the user tapped: a replaced card's tap sends nothing", async () => {
+    const h = renderApp();
+    const socket = await openMachineSession(h.machineSockets);
+    deliver(socket, pendingEvent("a_9", false));
+    await screen.findByTestId("approval-card");
+    const deny = screen.getByRole("button", { name: "Deny" });
+    // The daemon's newer dialog reaches the store before React re-renders the card.
+    act(() => {
+      void socket.opts.onEvent(pendingEvent("a_10", false));
+      fireEvent.click(deny);
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sentFor(socket, "ANSWER_APPROVAL").map((e) => e.payload)).not.toContainEqual({
+      approval_id: "a_10",
+      decision: "DENY",
+    });
   });
 
   it("a repeated identical APPROVAL_PENDING keeps the same card (no reset)", async () => {
