@@ -82,7 +82,7 @@ export const ApprovalPendingSchema = z.object({
     approval_id: approvalId,
     agent: AgentEnum,
     command: z.string().max(500),
-    prompt: z.string().max(500),
+    prompt: z.string().max(2000),
   }),
 });
 

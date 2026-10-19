@@ -149,11 +149,11 @@ describe("approval field bounds", () => {
     payload: { approval_id: "a_1", agent: "claude", command: "touch x", prompt: "Do you want to proceed?", ...overrides },
   });
 
-  it("accepts command and prompt at 500 chars and rejects 501", () => {
+  it("accepts command at 500 and prompt at 2000 chars, rejecting one more", () => {
     expect(WireEventSchema.safeParse(pending({ command: "c".repeat(500) })).success).toBe(true);
     expect(WireEventSchema.safeParse(pending({ command: "c".repeat(501) })).success).toBe(false);
-    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(500) })).success).toBe(true);
-    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(501) })).success).toBe(false);
+    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(2000) })).success).toBe(true);
+    expect(WireEventSchema.safeParse(pending({ prompt: "p".repeat(2001) })).success).toBe(false);
   });
 
   it("accepts approval_id at 64 chars and rejects 65", () => {

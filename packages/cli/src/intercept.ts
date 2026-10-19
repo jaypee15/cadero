@@ -110,13 +110,58 @@ const AGENT_PATTERNS: Record<AgentName, PatternDefinition[]> = {
 
 export interface InterceptHit {
   prompt: string;
+  /** Best-effort headline of the command. Never authoritative: show `dialog`. */
   command: string;
+  /**
+   * The whole on-screen dialog (header through the last option line), so text
+   * planted inside a command cannot make the card say something else.
+   */
+  dialog: string;
   /** Keystrokes that accept this prompt (defaults to the approval string). */
   approveInput?: string;
 }
 
 function trim500(value: string): string {
   return value.trim().slice(0, 500);
+}
+
+const DIALOG_CAP = 2000;
+
+/** Where each agent's dialog starts and which line ends it. */
+const DIALOG_REGION: Record<AgentName, { header: RegExp; option: RegExp }> = {
+  claude: {
+    header: /Bash command|Do you want to (?:make|proceed|run|execute|create|edit|write|delete)|\bAllow[^\n?]*\?/i,
+    option: /^[ \t]*[❯›>]?[ \t]*1\.[ \t]*Yes[^\n]*/im,
+  },
+  codex: {
+    header: /Would you like to run the following command\?/i,
+    option: /^[ \t]*[›>]?[ \t]*1\.[ \t]*Yes, proceed[^\n]*/im,
+  },
+  opencode: {
+    header: /Permission required/i,
+    option: /^[ \t]*[^\w\s]?[ \t]*Allow once[^\n]*/im,
+  },
+};
+
+/** The text from the earliest dialog header through the last option line. */
+function dialogText(agent: AgentName, normalized: string, from: number): string | undefined {
+  const { header, option } = DIALOG_REGION[agent];
+  let lastEnd = -1;
+  for (const m of normalized.matchAll(new RegExp(option.source, "gim"))) {
+    lastEnd = m.index! + m[0].length;
+  }
+  if (lastEnd < from) return undefined;
+  const head = normalized.slice(0, lastEnd);
+  const start = head.search(header);
+  if (start < 0) return undefined;
+  const text = head
+    .slice(start)
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trimEnd())
+    .join("\n")
+    .replace(/\n{2,}/g, "\n")
+    .trim();
+  return text.length > DIALOG_CAP ? `${text.slice(0, DIALOG_CAP - 1)}…` : text;
 }
 
 /** Lines trimmed; beyond 500 characters the cut is visible, never silent. */
@@ -159,7 +204,11 @@ export function findIntercept(
     .replace(/\x1b\[[0-9;]*[ABCDG]/g, " ")
     .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
-    .replace(/\r\n/g, "\n");
+    .replace(/\r\n/g, "\n")
+    // Invisible and look-alike blanks must not hide or reshape text.
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, " ");
   // Each pattern contributes its LAST match. Option-anchored dialog patterns
   // compete by where they end (the newest wins; ties go to list order);
   // otherwise the first matching pattern in list order is used.
@@ -182,7 +231,8 @@ export function findIntercept(
   const extracted = def.commandPattern ? match[0].match(def.commandPattern)?.[1] : undefined;
   const fromPattern = extracted ? cardText(extracted) : "";
   const command = fromPattern || extractCommand(normalized, match.index!) || prompt;
-  return { prompt, command, approveInput: def.approveInput, end: best.end };
+  const dialog = (def.dialog ? dialogText(agent, normalized, match.index!) : undefined) ?? prompt;
+  return { prompt, command, dialog, approveInput: def.approveInput, end: best.end };
 }
 
 export function detectIntercept(
@@ -191,7 +241,7 @@ export function detectIntercept(
 ): InterceptHit | null {
   const hit = findIntercept(agent, chunk);
   if (!hit) return null;
-  return { prompt: hit.prompt, command: hit.command, approveInput: hit.approveInput };
+  return { prompt: hit.prompt, command: hit.command, dialog: hit.dialog, approveInput: hit.approveInput };
 }
 
 export function isSafeCommand(command: string, safeCommands: string[]): boolean {

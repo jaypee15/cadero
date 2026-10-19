@@ -31,6 +31,11 @@ export interface ApprovalWatcherOptions {
  */
 const WINDOW_CHARS = 4000;
 
+/** Redraws repeat a dialog, so a longer text ending in the same dialog is the same dialog. */
+function sameDialog(a: string, b: string): boolean {
+  return b.length > 0 && (a === b || a.endsWith(b));
+}
+
 async function writeKeys(write: (data: string) => void, input: string): Promise<void> {
   // TUIs drop input that arrives in the same buffer as the redraw it causes,
   // so multi-key answers ("down|enter") are written with a gap.
@@ -57,6 +62,8 @@ export class ApprovalWatcher {
   // The dialog that last closed: its repaint within quietMs is not a new dialog.
   private lastKey = "";
   private quietUntil = 0;
+  private held = "";
+  private recheck: NodeJS.Timeout | undefined;
 
   constructor(opts: ApprovalWatcherOptions) {
     this.opts = opts;
@@ -69,28 +76,42 @@ export class ApprovalWatcher {
   }
 
   observe(chunk: string): void {
-    const now = (this.opts.now ?? Date.now)();
     // Always accumulate: a new dialog can arrive while a card is open or right
     // after an answer (parallel tool calls).
     this.window = (this.window + chunk).slice(-WINDOW_CHARS);
+    this.detect();
+  }
+
+  private detect(): void {
+    const now = (this.opts.now ?? Date.now)();
     const hit = findIntercept(this.opts.agent, this.window);
     if (!hit) return;
-    const key = `${hit.prompt}\u0000${hit.command}`;
+    const key = hit.dialog;
     if (this.pending) {
-      if (this.pending.key === key) return; // the open dialog keeps redrawing: one card per dialog
+      if (sameDialog(key, this.pending.key)) {
+        // The open dialog keeps redrawing: one card per dialog. Dropping the
+        // copies keeps the next dialog's text from starting at an old redraw.
+        this.window = "";
+        return;
+      }
       // A different dialog is on screen: answering the old card would send
       // its keys to the new dialog.
       this.clear("ended");
-    } else if (key === this.lastKey && now < this.quietUntil) {
-      this.window = ""; // or it would be re-detected once the quiet period ends
-      return; // repaint of the dialog that just closed
+    } else if (sameDialog(key, this.lastKey) && now < this.quietUntil) {
+      // Repaint of the dialog that just closed. Hold it: if it was in fact a
+      // new identical dialog, the re-check at the end of the quiet period
+      // raises it.
+      this.held = this.window;
+      this.window = "";
+      return;
     }
     this.window = "";
     const approveInput = hit.approveInput ?? "\r";
     // No auto-approval: screen-scraped command text cannot be trusted to equal
     // what the agent will run, so every dialog is shown to the user.
     const id = this.opts.newId?.() ?? `a_${randomBytes(4).toString("hex")}`;
-    this.pending = { id, agent: this.opts.agent, command: hit.command, prompt: hit.prompt, approveInput, key };
+    this.cancelRecheck();
+    this.pending = { id, agent: this.opts.agent, command: hit.command, prompt: hit.dialog, approveInput, key };
     this.opts.onPending(this.current!);
   }
 
@@ -109,7 +130,13 @@ export class ApprovalWatcher {
   }
 
   end(): void {
+    this.cancelRecheck();
     if (this.pending) this.clear("ended");
+  }
+
+  private cancelRecheck(): void {
+    if (this.recheck) clearTimeout(this.recheck);
+    this.recheck = undefined;
   }
 
   private clear(outcome: ApprovalOutcome): void {
@@ -117,7 +144,19 @@ export class ApprovalWatcher {
     this.pending = undefined;
     this.lastKey = key;
     this.window = "";
+    this.held = "";
     this.quietUntil = (this.opts.now ?? Date.now)() + (this.opts.quietMs ?? 1000);
+    // A dialog drawn once inside the quiet window may never be redrawn, so
+    // look at what accumulated when the window ends.
+    this.cancelRecheck();
+    this.recheck = setTimeout(() => {
+      this.recheck = undefined;
+      this.quietUntil = 0;
+      this.window = this.held + this.window;
+      this.held = "";
+      if (!this.pending) this.detect();
+    }, this.opts.quietMs ?? 1000);
+    this.recheck.unref();
     this.opts.onCleared(id, outcome);
   }
 }
