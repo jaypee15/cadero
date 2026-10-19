@@ -6,6 +6,27 @@ import { createIndexedDbMachineStorage, type MachineStorage, type StoredMachine 
 
 export type MachinePhase = "connecting" | "online" | "offline" | "rejected" | "signed-out";
 
+/**
+ * A dialog the agent is waiting on. MACHINE_STATE says whether one exists
+ * (and its id); only APPROVAL_PENDING carries the whole on-screen dialog
+ * (`prompt`), so a state-only approval has `prompt: null` until it arrives.
+ */
+export interface MachineApproval {
+  id: string;
+  agent: MachineSession["agent"];
+  command: string;
+  prompt: string | null;
+  complete: boolean;
+}
+
+/**
+ * The phone may approve only what the user can read in full: a dialog the
+ * daemon marked complete whose whole text has been received.
+ */
+export function canApprove(approval: MachineApproval | null): boolean {
+  return approval !== null && approval.complete && approval.prompt !== null;
+}
+
 export interface MachineSessionView {
   id: string;
   agent: MachineSession["agent"];
@@ -16,6 +37,7 @@ export interface MachineSessionView {
   ended: boolean;
   endedReason?: string;
   terminal: string;
+  approval: MachineApproval | null;
 }
 
 export interface MachineView {
@@ -63,6 +85,11 @@ export interface MachineStore {
   setSink(sink: TerminalSink | null): void;
   sendResize(): void;
   sendPrompt(prompt: string): Promise<void>;
+  /**
+   * Answers the active session's pending approval. APPROVE is refused unless
+   * canApprove(); DENY is always allowed while one is pending.
+   */
+  answerApproval(decision: "APPROVE" | "DENY"): Promise<void>;
 }
 
 const REJECTED_REASON = "This machine's pairing is no longer valid — run `cadero pair` on it and scan again.";
@@ -193,6 +220,17 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       if (wasOnline && known?.deskAttached && !s.desk_attached && termDims && isActive(rt.stored.roomId, s.id)) {
         send(rt, { event: "TERMINAL_RESIZE", meta: { session_id: s.id }, payload: termDims });
       }
+      const p = s.pending_approval;
+      // Keep a dialog already received only while it is the same approval.
+      const approval: MachineApproval | null = p
+        ? {
+            id: p.approval_id,
+            agent: p.agent,
+            command: p.command,
+            prompt: known?.approval?.id === p.approval_id ? known.approval.prompt : null,
+            complete: p.complete,
+          }
+        : null;
       rt.sessions.set(s.id, {
         id: s.id,
         agent: s.agent,
@@ -202,12 +240,14 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         deskAttached: s.desk_attached,
         ended: false,
         terminal: known?.terminal ?? "",
+        approval,
       });
     }
     for (const session of rt.sessions.values()) {
       if (!listed.has(session.id) && !session.ended) {
         session.ended = true;
         session.endedReason = "session ended";
+        session.approval = null;
       }
     }
     if (!wasOnline) resyncActive(rt);
@@ -218,6 +258,8 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       case "MACHINE_STATE":
       case "TERMINAL_DATA":
       case "SESSION_ENDED":
+      case "APPROVAL_PENDING":
+      case "APPROVAL_CLEARED":
         return true;
       case "HEARTBEAT":
         // The daemon bridge's socket heartbeats as "machine"; phones use
@@ -261,6 +303,33 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         if (!session) return;
         session.ended = true;
         session.endedReason = event.payload.reason;
+        session.approval = null;
+        break;
+      }
+      case "APPROVAL_PENDING": {
+        const session = rt.sessions.get(event.meta.session_id);
+        if (!session || session.ended) return;
+        const { approval_id, agent, command, prompt, complete } = event.payload;
+        const current = session.approval;
+        // The daemon repeats APPROVAL_PENDING (after every MACHINE_STATE):
+        // identical data must not produce a new snapshot or reset the card.
+        if (
+          current?.id === approval_id &&
+          current.agent === agent &&
+          current.command === command &&
+          current.prompt === prompt &&
+          current.complete === complete
+        ) {
+          return;
+        }
+        session.approval = { id: approval_id, agent, command, prompt, complete };
+        break;
+      }
+      case "APPROVAL_CLEARED": {
+        const session = rt.sessions.get(event.meta.session_id);
+        // A clear for an older dialog must not drop a newer one.
+        if (!session || session.approval?.id !== event.payload.approval_id) return;
+        session.approval = null;
         break;
       }
       default:
@@ -458,6 +527,26 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         meta: { session_id: session.id },
         payload: { prompt },
       });
+    },
+    async answerApproval(decision) {
+      if (!active) return;
+      const rt = runtimes.get(active.roomId);
+      const session = rt?.sessions.get(active.sessionId);
+      if (!rt || !session || session.ended || !session.approval || rt.phase !== "online" || !rt.socket) return;
+      // Never approve a dialog the user could not read in full (Deny is safe).
+      if (decision === "APPROVE" && !canApprove(session.approval)) return;
+      const approvalId = session.approval.id;
+      await rt.socket.send({
+        event: "ANSWER_APPROVAL",
+        meta: { session_id: session.id },
+        payload: { approval_id: approvalId, decision },
+      });
+      // The daemon's APPROVAL_CLEARED confirms; clear now so the card goes
+      // away at once, unless a newer approval replaced it meanwhile.
+      if (session.approval?.id === approvalId) {
+        session.approval = null;
+        commit();
+      }
     },
   };
 

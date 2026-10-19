@@ -326,3 +326,124 @@ describe("machines flow", () => {
     expect(shown("MACH-2")).toBe(false);
   });
 });
+
+describe("machine approval cards", () => {
+  const DIALOG = "Bash command\n\n  rm -rf build && touch x\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+  const WARNING = "Couldn't read the whole dialog — check your desk or the Terminal tab.";
+
+  function pendingEvent(id: string, complete = true): WireEvent {
+    return {
+      event: "APPROVAL_PENDING",
+      meta: { session_id: SESSION },
+      payload: { approval_id: id, agent: "claude", command: "rm -rf build", prompt: DIALOG, complete },
+    };
+  }
+
+  function stateWithApproval(id: string): WireEvent {
+    if (STATE.event !== "MACHINE_STATE") throw new Error("unreachable");
+    return {
+      ...STATE,
+      payload: {
+        ...STATE.payload,
+        sessions: [
+          {
+            ...STATE.payload.sessions[0]!,
+            pending_approval: { approval_id: id, agent: "claude", command: "rm -rf build", complete: true },
+          },
+        ],
+      },
+    };
+  }
+
+  const card = () => screen.queryByTestId("approval-card");
+  const promptInput = () => screen.getByPlaceholderText(/prompt the agent/i) as HTMLInputElement;
+
+  function renderApp() {
+    sessionStorage.setItem("cadero_oauth_token", "cadero_abc");
+    const h = harness();
+    render(<CaderoApp store={h.store} machineStore={h.machineStore} />);
+    return h;
+  }
+
+  it("shows the badge, the dot and the full dialog; disables the prompt; Deny answers and clears the card", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    expect(promptInput().disabled).toBe(false);
+
+    deliver(socket, pendingEvent("a_1"));
+    const shownCard = await screen.findByTestId("approval-card");
+    // The whole on-screen dialog is what the user approves on, verbatim.
+    expect(shownCard.querySelector("pre")!.textContent).toBe(DIALOG);
+    expect(screen.getByText("rm -rf build")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeDefined();
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(promptInput().disabled).toBe(true);
+    expect(screen.getByLabelText("pending approval").getAttribute("data-pending")).toBe("true");
+
+    // The Machines panel marks the session too.
+    fireEvent.click(screen.getByRole("button", { name: "Machines" }));
+    expect(await screen.findByText("needs approval")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByText("needs approval")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    await waitFor(() => expect(sentFor(socket, "ANSWER_APPROVAL")).toHaveLength(1));
+    expect(sentFor(socket, "ANSWER_APPROVAL")[0]!.payload).toEqual({ approval_id: "a_1", decision: "DENY" });
+    await waitFor(() => expect(card()).toBeNull());
+    expect(screen.queryByLabelText("pending approval")).toBeNull();
+    expect(promptInput().disabled).toBe(false);
+  });
+
+  it("an incomplete dialog is Deny-only and says so", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, pendingEvent("a_2", false));
+    await screen.findByTestId("approval-card");
+    expect(screen.getByText(WARNING)).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    await waitFor(() =>
+      expect(sentFor(socket, "ANSWER_APPROVAL").map((e) => e.payload)).toEqual([
+        { approval_id: "a_2", decision: "DENY" },
+      ]),
+    );
+  });
+
+  it("a state-only approval is Deny-only until APPROVAL_PENDING brings the full dialog", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, stateWithApproval("a_3"));
+    await screen.findByTestId("approval-card");
+    expect(screen.getByText(WARNING)).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeDefined();
+    expect(promptInput().disabled).toBe(true);
+
+    deliver(socket, pendingEvent("a_3"));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(screen.queryByText(WARNING)).toBeNull();
+    await waitFor(() =>
+      expect(sentFor(socket, "ANSWER_APPROVAL").map((e) => e.payload)).toEqual([
+        { approval_id: "a_3", decision: "APPROVE" },
+      ]),
+    );
+    await waitFor(() => expect(card()).toBeNull());
+  });
+
+  it("a repeated identical APPROVAL_PENDING keeps the same card (no reset)", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    deliver(socket, pendingEvent("a_4"));
+    const first = await screen.findByTestId("approval-card");
+    // Same DOM nodes afterwards: a user scrolled down the dialog keeps their place.
+    const firstDialog = first.querySelector("pre")!;
+    deliver(socket, pendingEvent("a_4"));
+    deliver(socket, stateWithApproval("a_4"));
+    deliver(socket, pendingEvent("a_4"));
+    expect(card()).toBe(first);
+    expect(card()!.querySelector("pre")).toBe(firstDialog);
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDefined();
+    expect(sentFor(socket, "ANSWER_APPROVAL")).toHaveLength(0);
+  });
+});

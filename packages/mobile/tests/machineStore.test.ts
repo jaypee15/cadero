@@ -549,3 +549,193 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
     expect(lastStored).toEqual([a.room, b.room]);
   });
 });
+
+describe("createMachineStore approvals (real relay, machine room)", () => {
+  const DIALOG = "Bash command\n\n  touch x\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+
+  function pending(id: string, extra: { complete?: boolean; prompt?: string } = {}): WireEvent {
+    return {
+      event: "APPROVAL_PENDING",
+      meta: { session_id: SESSION },
+      payload: {
+        approval_id: id,
+        agent: "claude",
+        command: "touch x",
+        prompt: extra.prompt ?? DIALOG,
+        complete: extra.complete ?? true,
+      },
+    };
+  }
+
+  function clearedEvent(id: string): WireEvent {
+    return { event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: id, outcome: "desk" } };
+  }
+
+  function stateWithApproval(id: string | null, complete = true): WireEvent {
+    const event = stateEvent([SESSION]);
+    if (event.event === "MACHINE_STATE" && id !== null) {
+      event.payload.sessions[0]!.pending_approval = { approval_id: id, agent: "claude", command: "touch x", complete };
+    }
+    return event;
+  }
+
+  function approvalOf(store: MachineStore, roomId: string) {
+    return machine(store, roomId).sessions.find((s) => s.id === SESSION)!.approval;
+  }
+
+  // Lets a wrongly-sent frame cross the relay before asserting none did.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+  it("APPROVAL_PENDING sets the session's approval with its full dialog", async () => {
+    const env = await setup();
+    await online(env);
+    expect(approvalOf(env.store, env.roomId)).toBeNull();
+    await env.peer.send(pending("a_1"));
+    await until(() => approvalOf(env.store, env.roomId) !== null, "approval");
+    expect(approvalOf(env.store, env.roomId)).toEqual({
+      id: "a_1",
+      agent: "claude",
+      command: "touch x",
+      prompt: DIALOG,
+      complete: true,
+    });
+  });
+
+  it("answerApproval APPROVE sends ANSWER_APPROVAL for the session's approval and clears it locally", async () => {
+    const env = await setup();
+    await online(env);
+    env.store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.peer.send(pending("a_1"));
+    await until(() => approvalOf(env.store, env.roomId) !== null, "approval");
+    await env.store.answerApproval("APPROVE");
+    expect(approvalOf(env.store, env.roomId)).toBeNull();
+    await until(() => env.peer.sent("ANSWER_APPROVAL").length > 0, "answer");
+    const answer = env.peer.sent("ANSWER_APPROVAL")[0]!;
+    expect(answer.meta.session_id).toBe(SESSION);
+    expect(answer.payload).toEqual({ approval_id: "a_1", decision: "APPROVE" });
+  });
+
+  it("an APPROVAL_CLEARED for another id does not clear a newer approval; a matching one does", async () => {
+    const env = await setup();
+    await online(env);
+    await env.peer.send(pending("a_2"));
+    await until(() => approvalOf(env.store, env.roomId)?.id === "a_2", "approval a_2");
+    await env.peer.send(clearedEvent("a_1"));
+    // A frame after the stale clear proves the clear was processed (relay order).
+    await env.peer.send(termData(SESSION, "after"));
+    await until(() => machine(env.store, env.roomId).sessions[0]!.terminal === "after", "later frame");
+    expect(approvalOf(env.store, env.roomId)?.id).toBe("a_2");
+    await env.peer.send(clearedEvent("a_2"));
+    await until(() => approvalOf(env.store, env.roomId) === null, "approval cleared");
+  });
+
+  it("MACHINE_STATE is authoritative: pending_approval sets it (Deny-only, no prompt yet); its absence clears it", async () => {
+    const env = await setup();
+    await online(env);
+    await env.peer.send(stateWithApproval("a_3"));
+    await until(() => approvalOf(env.store, env.roomId) !== null, "approval from state");
+    expect(approvalOf(env.store, env.roomId)).toEqual({
+      id: "a_3",
+      agent: "claude",
+      command: "touch x",
+      prompt: null,
+      complete: true,
+    });
+
+    // State-only: Approve is refused until the full prompt arrives.
+    env.store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.store.answerApproval("APPROVE");
+    await settle();
+    expect(env.peer.sent("ANSWER_APPROVAL")).toHaveLength(0);
+    expect(approvalOf(env.store, env.roomId)?.id).toBe("a_3");
+
+    // The daemon re-sends APPROVAL_PENDING after its state: the prompt lands.
+    await env.peer.send(pending("a_3"));
+    await until(() => approvalOf(env.store, env.roomId)?.prompt === DIALOG, "prompt received");
+    // A later state for the same id keeps the prompt already received.
+    await env.peer.send(stateWithApproval("a_3"));
+    await env.peer.send(termData(SESSION, "after-state"));
+    await until(() => machine(env.store, env.roomId).sessions[0]!.terminal.endsWith("after-state"), "later frame");
+    expect(approvalOf(env.store, env.roomId)?.prompt).toBe(DIALOG);
+
+    // A state for a different id replaces it and drops the old prompt.
+    await env.peer.send(stateWithApproval("a_4"));
+    await until(() => approvalOf(env.store, env.roomId)?.id === "a_4", "approval a_4");
+    expect(approvalOf(env.store, env.roomId)?.prompt).toBeNull();
+
+    await env.peer.send(stateWithApproval(null));
+    await until(() => approvalOf(env.store, env.roomId) === null, "approval cleared by state");
+  });
+
+  it("answerApproval with no pending approval sends nothing", async () => {
+    const env = await setup();
+    await online(env);
+    env.store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.store.answerApproval("APPROVE");
+    await env.store.answerApproval("DENY");
+    await settle();
+    expect(env.peer.sent("ANSWER_APPROVAL")).toHaveLength(0);
+  });
+
+  it("an incomplete dialog is Deny-only: APPROVE sends nothing, DENY is sent", async () => {
+    const env = await setup();
+    await online(env);
+    env.store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.peer.send(pending("a_5", { complete: false }));
+    await until(() => approvalOf(env.store, env.roomId) !== null, "approval");
+    expect(approvalOf(env.store, env.roomId)?.complete).toBe(false);
+    await env.store.answerApproval("APPROVE");
+    await settle();
+    expect(env.peer.sent("ANSWER_APPROVAL")).toHaveLength(0);
+    expect(approvalOf(env.store, env.roomId)?.id).toBe("a_5");
+
+    await env.store.answerApproval("DENY");
+    await until(() => env.peer.sent("ANSWER_APPROVAL").length > 0, "deny");
+    expect(env.peer.sent("ANSWER_APPROVAL")[0]!.payload).toEqual({ approval_id: "a_5", decision: "DENY" });
+    expect(approvalOf(env.store, env.roomId)).toBeNull();
+  });
+
+  it("a session that ends drops its approval, and answers for it send nothing", async () => {
+    const env = await setup();
+    await online(env);
+    env.store.setActive({ roomId: env.roomId, sessionId: SESSION });
+    await env.peer.send(pending("a_6"));
+    await until(() => approvalOf(env.store, env.roomId) !== null, "approval");
+    await env.peer.send({ event: "SESSION_ENDED", meta: { session_id: SESSION }, payload: { code: 0, reason: "bye" } });
+    await until(() => machine(env.store, env.roomId).sessions[0]!.ended, "ended");
+    expect(approvalOf(env.store, env.roomId)).toBeNull();
+    // A late APPROVAL_PENDING for an ended session is ignored.
+    await env.peer.send(pending("a_7"));
+    await env.store.answerApproval("DENY");
+    await settle();
+    expect(approvalOf(env.store, env.roomId)).toBeNull();
+    expect(env.peer.sent("ANSWER_APPROVAL")).toHaveLength(0);
+  });
+
+  it("a repeated identical APPROVAL_PENDING is a no-op (no new snapshot); new data for the id updates it", async () => {
+    let opts: MobileSocketOptions | undefined;
+    const M = { relay: "http://r", room: "mach_dddddddddddddddd", key: "D".repeat(43), label: "Desk" };
+    const store = createMachineStore({
+      socketFactory: (o) => {
+        opts = o;
+        return { connect: () => Promise.resolve(), send: () => Promise.resolve(), close: () => Promise.resolve() };
+      },
+      storage: createMemoryMachineStorage(),
+      offlineAfterMs: 30,
+    });
+    cleanups.push(() => store.removeMachine(M.room));
+    await store.addMachine(M, "token");
+    opts!.onEvent(stateEvent([SESSION]));
+    opts!.onEvent(pending("a_8", { complete: false, prompt: "partial" }));
+    const before = store.getSnapshot();
+    let notified = 0;
+    const unsubscribe = store.subscribe(() => (notified += 1));
+    opts!.onEvent(pending("a_8", { complete: false, prompt: "partial" }));
+    expect(notified).toBe(0);
+    expect(store.getSnapshot()).toBe(before);
+
+    opts!.onEvent(pending("a_8"));
+    unsubscribe();
+    expect(approvalOf(store, M.room)).toMatchObject({ id: "a_8", prompt: DIALOG, complete: true });
+  });
+});

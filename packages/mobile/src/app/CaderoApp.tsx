@@ -12,6 +12,7 @@ import {
 import { defaultMachineStore, type MachineStore } from "../state/machineStore";
 import { TerminalView, type TerminalApi } from "../components/TerminalView";
 import { InterceptOverlay } from "../components/InterceptOverlay";
+import { ApprovalCard } from "../components/ApprovalCard";
 import { PromptInput } from "../components/PromptInput";
 import { GapBanner } from "../components/GapBanner";
 import { Wordmark } from "../components/Wordmark";
@@ -40,6 +41,7 @@ export function CaderoApp({
   const activeMachineSession =
     activeMachine?.sessions.find((s) => s.id === machineSnap.active!.sessionId) ?? null;
   const machineMode = activeMachineSession !== null;
+  const machineApproval = activeMachineSession?.approval ?? null;
   const active =
     snapshot.sessions.find((s) => s.roomId === snapshot.activeId) ?? null;
   const activePhase = active?.phase ?? "need-pairing";
@@ -196,6 +198,18 @@ export function CaderoApp({
       }
     },
     [active, store],
+  );
+
+  const decideMachine = useCallback(
+    async (decision: "APPROVE" | "DENY") => {
+      setResolving(true);
+      try {
+        await machineStore.answerApproval(decision);
+      } finally {
+        setResolving(false);
+      }
+    },
+    [machineStore],
   );
 
   const sendPrompt = useCallback(
@@ -395,6 +409,13 @@ export function CaderoApp({
             {machineMode && (
               <span className="whitespace-nowrap rounded-lg bg-surface-3 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line">
                 {activeMachineSession!.title} · {activeMachine!.label}
+                {machineApproval && (
+                  <span
+                    data-pending="true"
+                    aria-label="pending approval"
+                    className="ml-1.5 inline-block h-2 w-2 rounded-full bg-amber-400"
+                  />
+                )}
               </span>
             )}
             {snapshot.sessions.map((s) => (
@@ -487,9 +508,18 @@ export function CaderoApp({
               onDecision={(d) => void decide(d)}
             />
           )}
+          {machineMode && machineApproval && (
+            <ApprovalCard
+              key={machineApproval.id}
+              approval={machineApproval}
+              // Offline the answer could not be delivered: keep the card visible but inert.
+              busy={resolving || machinePhase !== "live"}
+              onDecision={(d) => void decideMachine(d)}
+            />
+          )}
         </div>
         <PromptInput
-          disabled={machineMode ? viewPhase !== "live" : active?.intercept !== null || activePhase !== "live"}
+          disabled={machineMode ? viewPhase !== "live" || machineApproval !== null : active?.intercept !== null || activePhase !== "live"}
           onSend={(p) => void sendPrompt(p)}
         />
         {debug && (

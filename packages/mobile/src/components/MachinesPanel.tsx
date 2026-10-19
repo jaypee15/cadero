@@ -101,6 +101,9 @@ export function MachinesPanel({
                       <span className="block text-[11px] text-ink-faint">{session.agent}</span>
                     </span>
                     <span className="flex shrink-0 gap-1 text-[10px]">
+                      {session.approval && (
+                        <span className="rounded bg-amber-400 px-1.5 py-0.5 text-surface-0">needs approval</span>
+                      )}
                       {session.deskAttached && !session.ended && (
                         <span className="rounded bg-surface-3 px-1.5 py-0.5 text-ink-muted">at desk</span>
                       )}
