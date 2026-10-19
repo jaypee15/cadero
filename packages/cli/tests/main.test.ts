@@ -100,7 +100,7 @@ describe("runCli", () => {
   it("start without credentials exits 1 with guidance", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
     const errs: string[] = [];
-    const code = await runCli(["start", "--relay-url", "https://r.example.com"], {
+    const code = await runCli(["start", "--session", "--relay-url", "https://r.example.com"], {
       caderoDir: dir,
       stderr: (line) => errs.push(line),
     });
@@ -116,7 +116,7 @@ describe("runCli", () => {
       urls.push(String(input));
       throw new Error("stop at pair");
     }) as unknown as typeof fetch;
-    await expect(runCli(["start"], { caderoDir: dir, env: {}, fetchImpl })).rejects.toThrow(
+    await expect(runCli(["start", "--session"], { caderoDir: dir, env: {}, fetchImpl })).rejects.toThrow(
       "stop at pair",
     );
     expect(urls[0]).toContain("https://cadero.dev/v1/pair");
@@ -131,7 +131,7 @@ describe("runCli", () => {
       throw new Error("stop");
     }) as unknown as typeof fetch;
     await expect(
-      runCli(["start"], {
+      runCli(["start", "--session"], {
         caderoDir: dir,
         env: { CADERO_RELAY_URL: "https://relay.example.com" },
         fetchImpl,
@@ -149,7 +149,7 @@ describe("runCli", () => {
       throw new Error("stop");
     }) as unknown as typeof fetch;
     await expect(
-      runCli(["start", "--relay-url", "http://127.0.0.1:1"], {
+      runCli(["start", "--session", "--relay-url", "http://127.0.0.1:1"], {
         caderoDir: dir,
         env: { CADERO_RELAY_URL: "https://relay.example.com" },
         fetchImpl,
@@ -162,13 +162,90 @@ describe("runCli", () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
     writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "tok" }));
     const errs: string[] = [];
-    const code = await runCli(["start", "--relay-url", "https://r.example.com"], {
+    const code = await runCli(["start", "--session", "--relay-url", "https://r.example.com"], {
       caderoDir: dir,
       env: { CADERO_MIRROR_GRACE_MS: "banana" },
       stderr: (l) => errs.push(l),
     });
     expect(code).toBe(1);
     expect(errs.join("\n")).toContain("CADERO_MIRROR_GRACE_MS");
+  });
+
+  it("start pairs an unpaired machine, then runs the agent through the daemon", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const urls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 });
+    }) as typeof fetch;
+    const lines: string[] = [];
+    const errs: string[] = [];
+    const code = await runCli(["start"], {
+      caderoDir: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      fetchImpl,
+      isTTY: true,
+      stdout: (l) => lines.push(l),
+      stderr: (l) => errs.push(l),
+      connect: async () => null,
+    });
+    expect(urls).toEqual(["https://cadero.dev/v1/machines"]);
+    expect(JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")).roomId).toBe("mach_0000000000000001");
+    expect(lines.join("\n")).toContain("t=m");
+    expect(lines.join("\n")).toContain("You only need to do this once");
+    expect(errs.join("\n")).toContain("cadero start now runs claude through the Cadero daemon");
+    expect(errs.join("\n")).toContain("'claude' not found on PATH");
+    expect(code).toBe(127);
+  });
+
+  it("start on a paired machine shows no QR and goes straight to the agent", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const setup = await runCli(["pair", "--name", "Desk"], {
+      caderoDir: dir,
+      env: {},
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch,
+      isTTY: false,
+      stdout: () => undefined,
+      connect: async () => null,
+    });
+    expect(setup).toBe(0);
+    const fetchImpl = (async () => {
+      throw new Error("fetch must not be called for a paired machine");
+    }) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const errs: string[] = [];
+    const code = await runCli(["start", "--agent", "codex"], {
+      caderoDir: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      fetchImpl,
+      isTTY: true,
+      stdout: (l) => lines.push(l),
+      stderr: (l) => errs.push(l),
+      connect: async () => null,
+    });
+    expect(lines.join("\n")).not.toContain("cadero://");
+    expect(errs.join("\n")).toContain("cadero start now runs codex through the Cadero daemon");
+    expect(errs.join("\n")).toContain("'codex' not found on PATH");
+    expect(code).toBe(127);
+  });
+
+  it("start exits 1 without running the agent when the machine cannot be created", async () => {
+    dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+    const errs: string[] = [];
+    const code = await runCli(["start"], {
+      caderoDir: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      fetchImpl: (async () => new Response("{}", { status: 401 })) as typeof fetch,
+      stderr: (l) => errs.push(l),
+      connect: async () => null,
+    });
+    expect(code).toBe(1);
+    expect(errs.join("\n")).toContain("run: cadero login");
+    expect(errs.join("\n")).not.toContain("not found on PATH");
   });
 
   it("help exits 0 and prints usage", async () => {

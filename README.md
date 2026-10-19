@@ -16,8 +16,8 @@ approve/deny controls for every action the agent wants to take.
 - Local final veto: the daemon never executes shell commands from the
   network. Your phone sends high-level intents; the daemon validates
   everything and only ever feeds your existing agent's stdin.
-- Optional safelist: `.caderorc` (`{"safeCommands": ["npm test", ...]}`)
-  auto-approves listed commands without bothering your phone.
+- No auto-approval: every approval goes to your phone or your desk. The old
+  `.caderorc` `safeCommands` list no longer approves anything.
 
 ## Quickstart (self-host)
 
@@ -36,13 +36,16 @@ approve/deny controls for every action the agent wants to take.
    npm link ./packages/cli
    ```
 4. `cadero login` (requires `CADERO_GITHUB_CLIENT_ID` in your env)
-5. `cadero start --relay-url https://cadero.dev`
-6. Scan the terminal QR with your phone. Each `cadero start` creates its own
-   room; the phone keeps every paired session connected with a tab switcher.
+5. `cadero pair --relay-url https://cadero.dev`, then scan the terminal QR
+   with the Cadero app (once per computer).
+6. `cadero claude` (or `cadero start`, which pairs the machine on first use
+   and then runs the agent the same way). Every session on this computer
+   shows on your paired phone. For a one-off QR per session, use
+   `cadero start --session`.
 
 ## Multi-session
 
-Every `cadero start` runs one agent in its own room. The phone pairs to
+Every `cadero start --session` runs one agent in its own room. The phone pairs to
 as many rooms as you like and keeps them all connected: a tab bar switches
 between them, pending approvals show an amber badge on their tab, and
 sessions survive page reloads (per-tab `sessionStorage`, cleared when the
@@ -69,8 +72,12 @@ The phone then lists that machine and every agent its daemon is running
 (`cadero claude`, `cadero codex`, `cadero opencode`) — tap one to watch it
 live and send prompts. Run `cadero pair` again to add another phone, and
 `cadero pair --rotate` to revoke every phone (they must scan the new code).
-Approvals from the phone for daemon sessions arrive in a later release;
-`cadero start` keeps working as before in the meantime.
+`cadero start` does the same in one step: it pairs the machine on first use
+(one QR) and runs the agent through the daemon like `cadero claude`.
+`cadero start --session` keeps the old single-session QR flow.
+
+Every approval now goes to the phone or the desk; nothing is approved
+automatically (`.caderorc` `safeCommands` no longer approves anything).
 
 ## Configuration
 

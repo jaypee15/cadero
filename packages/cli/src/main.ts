@@ -45,8 +45,9 @@ const USAGE = `cadero — control local AI agents from your phone
 
 Usage:
   cadero login                          Authenticate with GitHub
-  cadero start [options]                Pair a session and start the agent
+  cadero start [options]                Run an agent through the daemon (pairs this machine on first use)
     --agent <claude|opencode|codex>          Agent binary to spawn (default: claude)
+    --session                                Old single-session QR flow
     --relay-url <url>                        Relay base URL (default: https://cadero.dev; or set CADERO_RELAY_URL)
   cadero pair [options]                 Pair your phone with this machine (once; shows every daemon session)
     --name <label>                           Machine name shown on the phone (default: hostname)
@@ -143,15 +144,13 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
   };
   const connectOnly = opts.connect ?? (() => DaemonConnection.connect(paths.socket, 500).catch(() => null));
 
+  // Starts the daemon when it is not running; shared by every launcher path.
+  const launcherConnect =
+    opts.connect ??
+    (() => ensureDaemon({ paths, spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env) }));
+
   if (command === "claude" || command === "codex" || command === "opencode") {
-    const connect =
-      opts.connect ??
-      (() =>
-        ensureDaemon({
-          paths,
-          spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env),
-        }));
-    return runLauncher({ agent: command, args: rest, cwd, env, paths, io, connect });
+    return runLauncher({ agent: command, args: rest, cwd, env, paths, io, connect: launcherConnect });
   }
 
   if (command === "attach") {
@@ -213,10 +212,7 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     // Bring the daemon up (or tell the running one) so the phone sees this
     // machine right away. Pairing itself succeeded either way, but the user
     // must learn when the phone will not see this machine yet.
-    const connect =
-      opts.connect ??
-      (() => ensureDaemon({ paths, spawnDaemon: () => spawnDetachedDaemon(paths, fileURLToPath(import.meta.url), env) }));
-    const notified = await notifyDaemonOfMachine(connect);
+    const notified = await notifyDaemonOfMachine(launcherConnect);
     if (notified === "busy-older") err(PAIR_DAEMON_BUSY);
     else if (notified === "unreachable") err(PAIR_DAEMON_UNREACHABLE);
     return 0;
@@ -276,8 +272,11 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     let agent: AgentName = "claude";
     // Resolution order: --relay-url > CADERO_RELAY_URL > the deployed relay.
     let relayUrl = env.CADERO_RELAY_URL ?? DEFAULT_RELAY_URL;
+    let sessionFlow = false;
     for (let i = 0; i < rest.length; i += 1) {
-      if (rest[i] === "--agent") {
+      if (rest[i] === "--session") {
+        sessionFlow = true;
+      } else if (rest[i] === "--agent") {
         agent = rest[i + 1] as AgentName;
         i += 1;
       } else if (rest[i] === "--relay-url") {
@@ -293,6 +292,35 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     if (!creds) {
       err("not logged in; run: cadero login");
       return 1;
+    }
+
+    if (!sessionFlow) {
+      let machine = await loadMachine(caderoDir);
+      if (!machine) {
+        // Never start the agent with a half-made machine: report and stop.
+        try {
+          machine = await createMachine({
+            relayUrl,
+            token: creds.githubToken,
+            label: defaultMachineLabel(),
+            fetchImpl,
+          });
+          await saveMachine(caderoDir, machine);
+        } catch (error) {
+          err(`cadero: could not pair this machine: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
+        await printPairingQr(out, machinePairingPayload(machine), opts.isTTY ?? process.stdout.isTTY ?? false);
+        out(`Scan with the Cadero app to add "${machine.label}". You only need to do this once per computer.`);
+        const notified = await notifyDaemonOfMachine(launcherConnect);
+        if (notified === "busy-older") err(PAIR_DAEMON_BUSY);
+        else if (notified === "unreachable") err(PAIR_DAEMON_UNREACHABLE);
+      }
+      err(
+        `cadero start now runs ${agent} through the Cadero daemon — every session on this computer shows on your paired phone. ` +
+          "(One-off session QR: cadero start --session)",
+      );
+      return runLauncher({ agent, args: [], cwd, env, paths, io, connect: launcherConnect });
     }
 
     // Validate the intercept timeout before pairing: an invalid value would

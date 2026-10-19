@@ -186,7 +186,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       cliLogBuffers[agent] = cliLogBuffers[agent] ?? [];
       const cliPty = pty.spawn(
         process.execPath,
-        [cliMain, "start", "--agent", agent, "--relay-url", RELAY_URL],
+        [cliMain, "start", "--session", "--agent", agent, "--relay-url", RELAY_URL],
         {
           name: "xterm-256color",
           cols: 200,
