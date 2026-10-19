@@ -132,13 +132,17 @@ describe("machine pairing end to end", () => {
       cols: 100,
       rows: 30,
     });
-    // The daemon has the session and no change is pending, so only the phone's request can
-    // produce the state it then receives.
+    // The session is started and the desk bound in one tick, so the answer to the phone's
+    // request lists it with the desk attached. If the daemon's relay join was still in flight,
+    // the relay first flushes the pushes it queued (one of them lists the session before the
+    // desk bound); frames arrive in order, so the latest state converges to the answer.
     await until(() => server.listSessions().length === 1, "daemon hosts the session");
     const { phone, phoneEvents } = await connectPhone();
-    const before = phoneEvents.length;
     await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
-    await until(() => hasSession(lastState(phoneEvents.slice(before))), "state answering the request");
+    await until(() => {
+      const s = lastState(phoneEvents);
+      return hasSession(s) && s?.event === "MACHINE_STATE" && s.payload.sessions[0]?.desk_attached === true;
+    }, "state answering the request");
     const state = lastState(phoneEvents);
     if (state?.event !== "MACHINE_STATE") throw new Error("no state");
     const session = state.payload.sessions[0]!;

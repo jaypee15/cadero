@@ -46,6 +46,10 @@ export class CaderoSocket {
   // Plaintext replay header: stable per instance, monotonic per send.
   private readonly sender = randomBytes(8).toString("hex");
   private nextSeq = 0;
+  /** Settles once every earlier send() has written (or failed). */
+  private sendChain: Promise<void> = Promise.resolve();
+  /** Settles once every earlier received frame has been handled (or dropped). */
+  private receiveChain: Promise<void> = Promise.resolve();
 
   constructor(opts: CaderoSocketOptions) {
     this.opts = opts;
@@ -131,7 +135,13 @@ export class CaderoSocket {
     } catch {
       return; // transport garbage: drop silently
     }
-    void decryptEnvelope(this.opts.sessionKey, envelope as EncryptedEnvelope)
+    // Decryption is async and its completion order is not arrival order: a
+    // later MACHINE_STATE overtaken by an earlier one would leave the stale
+    // one standing. Decrypt concurrently, deliver in arrival order.
+    const decrypted = decryptEnvelope(this.opts.sessionKey, envelope as EncryptedEnvelope);
+    decrypted.catch(() => undefined); // handled below, in order
+    this.receiveChain = this.receiveChain
+      .then(() => decrypted)
       .then((event) => this.eventHandler?.(event))
       .catch((err: unknown) => {
         if (err instanceof EnvelopeError && err.reason === "decryption_failed") {
@@ -184,13 +194,20 @@ export class CaderoSocket {
         timestamp: event.meta.timestamp ?? Math.floor(Date.now() / 1000),
       },
     };
-    // Encryption is async: assign the replay header only when the frame is
-    // actually placed on the wire, so seq order == wire order (a seq stamped
-    // before an out-of-order await would make the relay drop the frame).
-    const envelope = await encryptEnvelope(this.opts.roomId, this.opts.sessionKey, stamped);
-    ws.send(
-      JSON.stringify({ ...envelope, sender: this.sender, seq: this.nextSeq++ }),
-    );
+    // Encryption is async and finishes in any order; frames go on the wire in
+    // send() call order, or a state pushed earlier could overtake (and on the
+    // phone, outlive) a later one. The replay header is assigned at write
+    // time, so seq order == wire order.
+    const encrypted = encryptEnvelope(this.opts.roomId, this.opts.sessionKey, stamped);
+    const written = this.sendChain.then(async () => {
+      const envelope = await encrypted;
+      ws.send(
+        JSON.stringify({ ...envelope, sender: this.sender, seq: this.nextSeq++ }),
+      );
+    });
+    // A failed frame must not hold back the ones after it.
+    this.sendChain = written.catch(() => undefined);
+    return written;
   }
 
   async close(): Promise<void> {
