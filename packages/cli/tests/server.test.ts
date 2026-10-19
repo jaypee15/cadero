@@ -274,3 +274,45 @@ describe("DaemonServer lifecycle hooks", () => {
     await client.until((c) => c.output().includes("still-fine"));
   });
 });
+
+describe("DaemonServer approvals", () => {
+  const dialog = 'printf "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n"';
+  const fakeClaude = `stty raw -echo; ${dialog}; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+
+  it("reports approval changes and treats desk input as answering at the desk", async () => {
+    const paths = tempPaths();
+    const approvals: Array<{ id: string; event: { type: string; outcome?: string } }> = [];
+    await startServer(paths, {
+      onChange: (c) => {
+        if (c.type === "approval") approvals.push({ id: c.id, event: c.event });
+      },
+    });
+    const client = await TestClient.open(paths);
+    client.send(bashCreate(fakeClaude));
+    await client.until(() => approvals.length > 0);
+    expect(approvals[0]).toMatchObject({ id: "s_1", event: { type: "pending" } });
+    client.send({ t: "input", data: "\u001b" });
+    await client.until((c) => c.output().includes("key=[1b]"));
+    expect(approvals).toHaveLength(2);
+    expect(approvals[1]).toMatchObject({ id: "s_1", event: { type: "cleared", outcome: "desk" } });
+  });
+
+  it("raises a pending approval even for a command listed as safe in .caderorc (no auto-approval)", async () => {
+    const paths = tempPaths();
+    const cwd = mkdtempSync(join(tmpdir(), "cd-rc-"));
+    cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+    writeFileSync(join(cwd, ".caderorc"), JSON.stringify({ safeCommands: ["touch spike.txt"] }));
+    const approvals: Array<{ type: string }> = [];
+    const server = await startServer(paths, {
+      onChange: (c) => {
+        if (c.type === "approval") approvals.push(c.event);
+      },
+    });
+    const client = await TestClient.open(paths);
+    client.send({ ...(bashCreate(fakeClaude) as object), cwd });
+    await client.until(() => approvals.length > 0);
+    expect(approvals[0]).toMatchObject({ type: "pending" });
+    expect(server.getSession("s_1")?.pendingApproval).toBeDefined();
+    expect(client.output()).not.toContain("key=[");
+  });
+});

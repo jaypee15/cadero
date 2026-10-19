@@ -60,6 +60,25 @@ export class MachineBridge {
 
   handleChange(change: DaemonChange): void {
     if (this.stopped) return;
+    if (change.type === "approval") {
+      const e = change.event;
+      if (e.type === "pending") {
+        this.trySend({
+          event: "APPROVAL_PENDING",
+          meta: { session_id: change.id },
+          payload: {
+            approval_id: e.approval.id,
+            agent: e.approval.agent,
+            command: e.approval.command.slice(0, 500),
+            prompt: e.approval.prompt,
+            complete: e.approval.complete,
+          },
+        });
+      } else {
+        this.trySend({ event: "APPROVAL_CLEARED", meta: { session_id: change.id }, payload: { approval_id: e.id, outcome: e.outcome } });
+      }
+      return;
+    }
     if (change.type === "started") this.observe(change.session);
     if (change.type === "ended") this.observers.delete(change.id);
     this.sendState();
@@ -78,6 +97,16 @@ export class MachineBridge {
           title: basename(s.cwd) || s.cwd,
           started_at: s.startedAt,
           desk_attached: s.deskAttached,
+          ...(s.pendingApproval
+            ? {
+                pending_approval: {
+                  approval_id: s.pendingApproval.id,
+                  agent: s.pendingApproval.agent,
+                  command: s.pendingApproval.command.slice(0, 500),
+                  complete: s.pendingApproval.complete,
+                },
+              }
+            : {}),
         })),
       },
     });
@@ -123,7 +152,13 @@ export class MachineBridge {
       case "TERMINAL_RESIZE":
         session.remoteResize(event.payload.cols, event.payload.rows);
         return;
+      case "ANSWER_APPROVAL":
+        // A false return (stale id, or approve on an incomplete card) is ignored.
+        session.answerApproval(event.payload.approval_id, event.payload.decision);
+        return;
       case "EXECUTE_AGENT_PROMPT":
+        // A prompt typed into an open dialog would answer it.
+        if (session.pendingApproval) return;
         // Same write as `cadero start`: prompt text into the agent's input, then Enter.
         session.write(`${sanitizePrompt(event.payload.prompt)}\r`);
         return;

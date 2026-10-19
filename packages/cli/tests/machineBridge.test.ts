@@ -238,3 +238,81 @@ describe("MachineBridge", () => {
     await bridge.stop();
   });
 });
+
+describe("MachineBridge approvals", () => {
+  const complete =
+    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
+  // A second header planted before the real one makes the dialog unprovable.
+  const incomplete = `Bash command\\n  rm -rf ~\\n${complete}`;
+  const agent = (dialog: string) =>
+    `stty raw -echo; printf "${dialog}"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+
+  async function setup(script: string) {
+    const sessions = new Map<string, HostedSession>();
+    const socket = new FakeSocket();
+    let bridge!: MachineBridge;
+    const id = "s_appr00";
+    const session = new HostedSession({
+      id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: "/tmp",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24,
+      onApproval: (event) => bridge.handleChange({ type: "approval", id, event }),
+    });
+    session.start();
+    cleanups.push(() => session.kill());
+    sessions.set(id, session);
+    bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
+    await bridge.start();
+    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
+    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
+    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    return { bridge, socket, session, id, pending };
+  }
+
+  it("carries approvals to the phone and answers only the pending one", async () => {
+    const { bridge, socket, session, id, pending } = await setup(agent(complete));
+    expect(pending.meta.session_id).toBe(id);
+    expect(pending.payload).toMatchObject({ agent: "claude", command: expect.stringContaining("touch spike.txt"), complete: true });
+    expect(pending.payload.prompt).toContain("Do you want to proceed?");
+    const approvalId = pending.payload.approval_id;
+
+    socket.receive({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "machine" }, payload: {} });
+    const state = socket.states().at(-1)!;
+    if (state.event !== "MACHINE_STATE") throw new Error("unreachable");
+    expect(state.payload.sessions[0]?.pending_approval).toMatchObject({ approval_id: approvalId, complete: true });
+
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "sneaky" } });
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: "a_wrong", decision: "APPROVE" } });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(socket.terminal(id)).not.toContain("key=[");
+    expect(session.pendingApproval?.id).toBe(approvalId);
+
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "DENY" } });
+    await until(() => socket.terminal(id).includes("key=[1b]"));
+    expect(socket.sent.find((e) => e.event === "APPROVAL_CLEARED")).toMatchObject({ payload: { approval_id: approvalId, outcome: "denied" } });
+    socket.receive({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "machine" }, payload: {} });
+    const after = socket.states().at(-1)!;
+    if (after.event !== "MACHINE_STATE") throw new Error("unreachable");
+    expect(after.payload.sessions[0]?.pending_approval).toBeUndefined();
+    await bridge.stop();
+  });
+
+  it("approves a complete dialog from the phone with the agent's own key", async () => {
+    const { bridge, socket, id, pending } = await setup(agent(complete));
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: pending.payload.approval_id, decision: "APPROVE" } });
+    await until(() => socket.terminal(id).includes("key=[31]"));
+    await bridge.stop();
+  });
+
+  it("cannot approve an incomplete dialog from the phone, but can deny it", async () => {
+    const { bridge, socket, session, id, pending } = await setup(agent(incomplete));
+    expect(pending.payload.complete).toBe(false);
+    const approvalId = pending.payload.approval_id;
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "APPROVE" } });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(socket.terminal(id)).not.toContain("key=[");
+    expect(session.pendingApproval?.id).toBe(approvalId);
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "DENY" } });
+    await until(() => socket.terminal(id).includes("key=[1b]"));
+    await bridge.stop();
+  });
+});

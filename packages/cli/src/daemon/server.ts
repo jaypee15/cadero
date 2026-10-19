@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, linkSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { HostedSession, type HostedClient, type HostedSessionOptions } from "./hostedSession.js";
+import { HostedSession, type ApprovalEvent, type HostedClient, type HostedSessionOptions } from "./hostedSession.js";
 import {
   DAEMON_PROTOCOL,
   encodeMessage,
@@ -21,7 +21,8 @@ export class DaemonAlreadyRunningError extends Error {
 export type DaemonChange =
   | { type: "started"; session: HostedSession }
   | { type: "ended"; id: string; code: number }
-  | { type: "desk"; id: string };
+  | { type: "desk"; id: string }
+  | { type: "approval"; id: string; event: ApprovalEvent };
 
 export interface DaemonServerOptions {
   paths: DaemonPaths;
@@ -271,6 +272,7 @@ export class DaemonServer {
           cols: msg.cols,
           rows: msg.rows,
           spawn: this.opts.spawn,
+          onApproval: (event) => this.notify({ type: "approval", id, event }),
           onExit: (code) => {
             this.sessions.delete(id);
             this.notify({ type: "ended", id, code });
@@ -308,7 +310,7 @@ export class DaemonServer {
         return;
       }
       case "input":
-        bound()?.write(msg.data);
+        bound()?.deskWrite(msg.data);
         return;
       case "resize":
         bound()?.resize(msg.cols, msg.rows);

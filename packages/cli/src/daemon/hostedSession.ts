@@ -1,4 +1,5 @@
 import type { AgentName } from "../intercept.js";
+import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
 import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
@@ -6,6 +7,10 @@ import type { DaemonMessage, SessionInfo } from "./ipc.js";
 export interface HostedClient {
   send(msg: DaemonMessage): void;
 }
+
+export type ApprovalEvent =
+  | { type: "pending"; approval: PendingApproval }
+  | { type: "cleared"; id: string; outcome: ApprovalOutcome };
 
 export interface HostedSessionOptions {
   id: string;
@@ -18,6 +23,7 @@ export interface HostedSessionOptions {
   rows: number;
   spawn?: (opts: PtyOptions) => PtySession;
   onExit?: (code: number) => void;
+  onApproval?: (event: ApprovalEvent) => void;
   now?: () => number;
 }
 
@@ -45,6 +51,7 @@ export class HostedSession {
   private cols: number;
   private rows: number;
   private exited = false;
+  private watcher: ApprovalWatcher | undefined;
 
   constructor(opts: HostedSessionOptions) {
     this.opts = opts;
@@ -72,9 +79,16 @@ export class HostedSession {
       env: this.opts.env,
       extraEnv: { CADERO_SESSION: this.id },
     });
+    this.watcher = new ApprovalWatcher({
+      agent: this.agent,
+      write: (data) => this.pty?.write(data),
+      onPending: (approval) => this.emitApproval({ type: "pending", approval }),
+      onCleared: (id, outcome) => this.emitApproval({ type: "cleared", id, outcome }),
+    });
     this.pty.onData((chunk) => {
       this.scrollback = safeTruncate(this.scrollback + chunk, HostedSession.SCROLLBACK_LIMIT);
       this.modes.push(chunk);
+      this.watcher?.observe(chunk);
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
       for (const observer of [...this.observers]) this.deliver(observer, { t: "output", data: chunk }, this.observers);
     });
@@ -87,6 +101,7 @@ export class HostedSession {
       this.clients.clear();
       this.observers.clear();
       this.pty = undefined;
+      this.watcher?.end();
       this.opts.onExit?.(code);
     });
   }
@@ -173,6 +188,29 @@ export class HostedSession {
     if (this.clients.size > 0 || this.exited) return false;
     this.resize(cols, rows);
     return true;
+  }
+
+  get pendingApproval(): PendingApproval | undefined {
+    return this.watcher?.current;
+  }
+
+  answerApproval(id: string, decision: "APPROVE" | "DENY"): boolean {
+    return this.watcher?.answer(id, decision) ?? false;
+  }
+
+  /** Desk keystrokes: while a dialog is open they answer it at the desk. */
+  deskWrite(data: string): void {
+    this.watcher?.deskInput();
+    this.write(data);
+  }
+
+  /** A listener bug must not escape into the node-pty callback. */
+  private emitApproval(event: ApprovalEvent): void {
+    try {
+      this.opts.onApproval?.(event);
+    } catch {
+      // the daemon logs listener failures at the server level
+    }
   }
 
   write(data: string): void {

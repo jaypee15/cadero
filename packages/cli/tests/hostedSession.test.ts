@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DaemonMessage } from "../src/daemon/ipc.js";
-import { HostedSession, type HostedClient } from "../src/daemon/hostedSession.js";
+import { HostedSession, type ApprovalEvent, type HostedClient } from "../src/daemon/hostedSession.js";
 import type { PtySession } from "../src/pty.js";
 
 class FakePty implements PtySession {
@@ -279,5 +279,58 @@ describe("HostedSession observers", () => {
     expect(session.remoteReplay()).toContain("early");
     expect(session.remoteReplay()).not.toContain("\u001b[c");
     session.kill();
+  });
+});
+
+const FAKE_CLAUDE =
+  'stty raw -echo; printf "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5';
+
+function approvalSession(id: string, script: string, onApproval: (e: ApprovalEvent) => void): HostedSession {
+  return new HostedSession({
+    id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: process.cwd(),
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24, onApproval,
+  });
+}
+
+describe("HostedSession approvals", () => {
+  it("raises a pending approval and answers it with the approve key", async () => {
+    const events: ApprovalEvent[] = [];
+    const session = approvalSession("s_appr01", FAKE_CLAUDE, (e) => events.push(e));
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until(() => session.pendingApproval !== undefined);
+    const id = session.pendingApproval!.id;
+    expect(session.pendingApproval).toMatchObject({ agent: "claude", command: expect.stringContaining("touch spike.txt"), complete: true });
+    expect(session.answerApproval("not-it", "APPROVE")).toBe(false);
+    expect(session.answerApproval(id, "APPROVE")).toBe(true);
+    await observer.until((c) => c.output().includes("key=[31]"));
+    expect(events).toEqual([{ type: "pending", approval: expect.objectContaining({ id }) }, { type: "cleared", id, outcome: "approved" }]);
+    session.kill();
+  });
+
+  it("desk input clears the pending approval as answered at the desk", async () => {
+    const events: ApprovalEvent[] = [];
+    const session = approvalSession("s_appr02", FAKE_CLAUDE, (e) => events.push(e));
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until(() => session.pendingApproval !== undefined);
+    session.deskWrite("\u001b");
+    await observer.until((c) => c.output().includes("key=[1b]"));
+    expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
+    expect(session.pendingApproval).toBeUndefined();
+    session.kill();
+  });
+
+  it("clears a pending approval as ended when the agent exits", async () => {
+    const events: ApprovalEvent[] = [];
+    const session = approvalSession("s_appr03", 'printf "Do you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. No\\n"; sleep 0.3; exit 0', (e) => events.push(e));
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until((c) => c.messages.some((m) => m.t === "exit"));
+    expect(events.map((e) => e.type)).toEqual(["pending", "cleared"]);
+    expect(events.at(-1)).toMatchObject({ outcome: "ended" });
   });
 });
