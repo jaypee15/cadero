@@ -141,8 +141,12 @@ cadero login          # approve the code at github.com/login/device
 cadero start --relay-url https://cadero.dev
 ```
 
-Scan the terminal QR with your phone — `https://cadero.dev` goes live with
-your local agent session.
+`cadero start` runs the agent through the Cadero daemon. The first time on
+this computer it pairs the machine: scan the terminal QR with your phone,
+then press Enter to start the agent. After that, every agent you run with
+`cadero start` or `cadero claude` (also `codex`, `opencode`) shows on the
+paired phone at `https://cadero.dev` with no QR. For the old one-off QR per
+session, use `cadero start --session` (deprecated).
 
 ## Notes
 

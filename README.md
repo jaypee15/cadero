@@ -73,11 +73,24 @@ The phone then lists that machine and every agent its daemon is running
 live and send prompts. Run `cadero pair` again to add another phone, and
 `cadero pair --rotate` to revoke every phone (they must scan the new code).
 `cadero start` does the same in one step: it pairs the machine on first use
-(one QR) and runs the agent through the daemon like `cadero claude`.
-`cadero start --session` keeps the old single-session QR flow.
+(one QR; press Enter once you have scanned it) and runs the agent through the
+daemon like `cadero claude`. `cadero start --session` keeps the old
+single-session QR flow; it is deprecated and will be removed.
 
-Every approval now goes to the phone or the desk; nothing is approved
-automatically (`.caderorc` `safeCommands` no longer approves anything).
+### Approvals from the phone
+
+- A card reaches the phone only when the agent itself asks: Cadero reads the
+  agent's own permission dialog off the screen. An agent configured to
+  approve on its own (for example Claude Code with `defaultMode: "auto"`, or
+  Codex with `approvals_reviewer = "auto_review"`) never shows a dialog, so
+  the phone never shows a card. Cadero does not change those settings.
+- Approve appears only when the card provably shows the whole dialog
+  (Claude's Bash dialog, Codex's command dialog). Claude file edits
+  (create/edit/write/delete) and every opencode approval are Deny-only from
+  the phone for now: their cards cannot show the full diff or which option
+  Enter would pick. Answer those at your desk, or tap View terminal.
+- Nothing is approved automatically: `.caderorc` `safeCommands` no longer
+  auto-approves anything.
 
 ## Configuration
 

@@ -9,36 +9,6 @@ const E2E_TOKEN = process.env.CADERO_E2E_TOKEN as string;
 const PAYLOAD = process.env.CADERO_E2E_PAYLOAD as string;
 
 async function pair(page: Page, payload: string = PAYLOAD): Promise<void> {
-  // TEMP DIAGNOSTIC: log ws frames received by the page.
-  page.on("websocket", (ws) => {
-    console.log(`[ws-trace] ws opened: ${ws.url()}`);
-    ws.on("framereceived", (data) => {
-      const text = typeof data === "string" ? data : String(data);
-      const decoded = (() => {
-        try {
-          const j = JSON.parse(text) as { event?: string };
-          return j.event ?? "encrypted";
-        } catch {
-          return "unparsed";
-        }
-      })();
-      console.log(`[ws-trace] received event=${decoded}`);
-    });
-    ws.on("framesent", (data) => {
-      const text = typeof data === "string" ? data : String(data);
-      const event = (() => {
-        try {
-          const j = JSON.parse(text) as { event?: string };
-          return `sent-event=${j.event ?? "envelope"}`;
-        } catch {
-          return "sent=envelope";
-        }
-      })();
-      if (event.includes("EXECUTE") || event.includes("RESOLVE") || event.includes("TERMINAL_RESIZE")) {
-        console.log(`[ws-trace] ${event}`);
-      }
-    });
-  });
   await page.goto(`/app?token-not-used#token=${E2E_TOKEN}`);
   // Manual paste lives behind the Advanced disclosure.
   await page.getByRole("button", { name: /advanced.*paste the pairing payload/i }).click();
