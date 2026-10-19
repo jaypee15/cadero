@@ -214,3 +214,78 @@ describe("machine pairing end to end", () => {
     expect(closed).toBe(4401);
   }, 15000);
 });
+
+describe("phone approvals end to end", () => {
+  // The complete Claude dialog, so the approval is answerable from the phone. Keys are read as
+  // hex bytes: bash's read would turn a CR into LF.
+  const DIALOG =
+    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
+  const FAKE_AGENT = `stty raw -echo; printf "${DIALOG}"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+  const keyCount = (events: WireEvent[], id: string) => terminal(events, id).split("key=[").length - 1;
+
+  async function dialogSession() {
+    const s = await stack();
+    const daemon = await s.startDaemon();
+    const desk = await DaemonConnection.connect(daemon.paths.socket);
+    cleanups.push(() => desk.close());
+    desk.send({ t: "create", agent: "claude", command: "/bin/bash", args: ["-c", FAKE_AGENT], cwd: "/tmp", env: BASH_ENV, cols: 80, rows: 24 });
+    await until(() => daemon.server.listSessions().length === 1, "daemon hosts the session");
+    const id = daemon.server.listSessions()[0]!.id;
+    await until(() => daemon.server.getSession(id)?.pendingApproval !== undefined, "dialog pending on the daemon");
+    const { phone, phoneEvents } = await s.connectPhone();
+    await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
+    await until(() => phoneEvents.some((e) => e.event === "APPROVAL_PENDING"), "approval reaches the late phone");
+    const pending = phoneEvents.find((e) => e.event === "APPROVAL_PENDING");
+    if (pending?.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    expect(pending.meta.session_id).toBe(id);
+    expect(pending.payload).toMatchObject({ agent: "claude", complete: true });
+    expect(pending.payload.command).toContain("touch spike.txt");
+    expect(pending.payload.prompt).toContain("touch spike.txt");
+    const state = lastState(phoneEvents);
+    if (state?.event !== "MACHINE_STATE") throw new Error("no state");
+    expect(state.payload.sessions[0]?.pending_approval).toMatchObject({ approval_id: pending.payload.approval_id, complete: true });
+    const sync = async () => {
+      const before = phoneEvents.length;
+      await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
+      await until(() => lastState(phoneEvents.slice(before)) !== undefined, "state round trip");
+    };
+    return { desk, phone, phoneEvents, id, approvalId: pending.payload.approval_id, sync };
+  }
+
+  const answer = (phone: CaderoSocket, id: string, approval_id: string, decision: "APPROVE" | "DENY") =>
+    phone.send({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id, decision } });
+  const cleared = (events: WireEvent[], outcome: string) =>
+    events.some((e) => e.event === "APPROVAL_CLEARED" && e.payload.outcome === outcome);
+
+  it("phone approves a dialog", async () => {
+    const { phone, phoneEvents, id, approvalId, sync } = await dialogSession();
+    await answer(phone, id, approvalId, "APPROVE");
+    await until(() => terminal(phoneEvents, id).includes("key=[31]"), "agent received 1");
+    await until(() => cleared(phoneEvents, "approved"), "approval cleared as approved");
+    await sync();
+    const state = lastState(phoneEvents);
+    if (state?.event !== "MACHINE_STATE") throw new Error("no state");
+    expect(state.payload.sessions[0]?.pending_approval).toBeUndefined();
+  }, 30000);
+
+  it("phone denies, and a stale answer writes nothing", async () => {
+    const { phone, phoneEvents, id, approvalId, sync } = await dialogSession();
+    await answer(phone, id, "not-the-pending-approval", "APPROVE");
+    await sync();
+    expect(keyCount(phoneEvents, id)).toBe(0);
+    await answer(phone, id, approvalId, "DENY");
+    await until(() => terminal(phoneEvents, id).includes("key=[1b]"), "agent received Esc");
+    await until(() => cleared(phoneEvents, "denied"), "approval cleared as denied");
+  }, 30000);
+
+  it("the desk answers first; the phone's late answer is dropped", async () => {
+    const { desk, phone, phoneEvents, id, approvalId, sync } = await dialogSession();
+    desk.send({ t: "input", data: "1" });
+    await until(() => cleared(phoneEvents, "desk"), "approval cleared by the desk");
+    await until(() => terminal(phoneEvents, id).includes("key=[31]"), "agent received the desk's key");
+    await answer(phone, id, approvalId, "DENY");
+    await sync();
+    expect(keyCount(phoneEvents, id)).toBe(1);
+    expect(terminal(phoneEvents, id)).not.toContain("key=[1b]");
+  }, 30000);
+});
