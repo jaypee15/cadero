@@ -220,7 +220,8 @@ describe("phone approvals end to end", () => {
   // hex bytes: bash's read would turn a CR into LF.
   const DIALOG =
     "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
-  const FAKE_AGENT = `stty raw -echo; printf "${DIALOG}"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+  // Reports every byte it receives, so a key that leaked to the agent cannot hide unread in the pty.
+  const FAKE_AGENT = `stty raw -echo; printf "${DIALOG}"; while :; do k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; [ -n "$k" ] || break; printf "key=[%s]\\n" "$k"; done`;
   const keyCount = (events: WireEvent[], id: string) => terminal(events, id).split("key=[").length - 1;
 
   async function dialogSession() {
@@ -245,9 +246,10 @@ describe("phone approvals end to end", () => {
     if (state?.event !== "MACHINE_STATE") throw new Error("no state");
     expect(state.payload.sessions[0]?.pending_approval).toMatchObject({ approval_id: pending.payload.approval_id, complete: true });
     const sync = async () => {
-      const before = phoneEvents.length;
+      const states = () => phoneEvents.filter((e) => e.event === "MACHINE_STATE").length;
+      const before = states();
       await phone.send({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "phone" }, payload: {} });
-      await until(() => lastState(phoneEvents.slice(before)) !== undefined, "state round trip");
+      await until(() => states() > before, "state round trip");
     };
     return { desk, phone, phoneEvents, id, approvalId: pending.payload.approval_id, sync };
   }
