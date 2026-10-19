@@ -317,6 +317,20 @@ describe("MachineBridge approvals", () => {
   });
 });
 
+describe("MachineBridge bookkeeping", () => {
+  it("forgets a session's prompt-hold timestamp when the session ends", async () => {
+    const socket = new FakeSocket();
+    const bridge = new MachineBridge({ label: "M", socket, now: () => 0, source: { listSessions: () => [], getSession: () => undefined } });
+    await bridge.start();
+    bridge.handleChange({ type: "approval", id: "s_gone01", event: { type: "cleared", id: "a_1", outcome: "desk" } });
+    const clearedAt = (bridge as unknown as { clearedAt: Map<string, number> }).clearedAt;
+    expect(clearedAt.has("s_gone01")).toBe(true);
+    bridge.handleChange({ type: "ended", id: "s_gone01", code: 0 });
+    expect(clearedAt.has("s_gone01")).toBe(false);
+    await bridge.stop();
+  });
+});
+
 describe("MachineBridge approval hardening", () => {
   const complete =
     "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";

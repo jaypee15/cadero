@@ -76,7 +76,11 @@ export class MachineBridge {
       return;
     }
     if (change.type === "started") this.observe(change.session);
-    if (change.type === "ended") this.observers.delete(change.id);
+    if (change.type === "ended") {
+      this.observers.delete(change.id);
+      // Session ids are never reused; the hold timestamp would only pile up.
+      this.clearedAt.delete(change.id);
+    }
     this.sendState();
   }
 

@@ -126,14 +126,25 @@ export function safeTruncate(text: string, limit: number): string {
 }
 
 /**
+ * Mouse button-code bits for motion (32) and the wheel (64). Reports with
+ * either bit arrive on their own when the pointer moves or scrolls; a press
+ * or release is a person clicking (clicking "Allow once" in opencode answers
+ * the dialog), so only those count as desk input.
+ */
+const MOUSE_PASSIVE_BITS = 32 | 64;
+
+/** SGR mouse report: CSI < button ; x ; y M|m. */
+const SGR_MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g;
+/** X10 mouse report: CSI M then three bytes, the first being 32 + button code. */
+const X10_MOUSE = /\x1b\[M([\s\S])[\s\S]{2}/g;
+
+/**
  * Automatic replies and reports the desk terminal sends on its own (focus,
- * mouse, answers to the agent's queries). They are not a person answering a
- * dialog, so they must not count as desk input.
+ * mouse motion and wheel, answers to the agent's queries). They are not a
+ * person answering a dialog, so they must not count as desk input.
  */
 const TERMINAL_REPORTS: RegExp[] = [
   /\x1b\[[IO]/g, // focus in/out
-  /\x1b\[<\d+;\d+;\d+[Mm]/g, // SGR mouse
-  /\x1b\[M[\s\S]{3}/g, // X10 mouse
   /\x1b\[\d+;\d+R/g, // cursor position report
   /\x1b\[[?>][\d;]*c/g, // DA1/DA2 replies
   /\x1b\[\?\d+;\d+\$y/g, // DECRPM
@@ -143,5 +154,9 @@ const TERMINAL_REPORTS: RegExp[] = [
 ];
 
 export function stripTerminalReports(data: string): string {
-  return stripAll(data, TERMINAL_REPORTS);
+  const passive = (whole: string, code: number) => ((code & MOUSE_PASSIVE_BITS) !== 0 ? "" : whole);
+  const out = data
+    .replace(SGR_MOUSE, (whole, button: string) => passive(whole, Number(button)))
+    .replace(X10_MOUSE, (whole, byte: string) => passive(whole, byte.charCodeAt(0) - 32));
+  return stripAll(out, TERMINAL_REPORTS);
 }

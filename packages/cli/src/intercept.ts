@@ -70,6 +70,15 @@ interface DialogShape {
   approveInput: string;
   /** Without a header, a line ending in "?" must sit this close above the option. */
   questionWithin?: number;
+  /**
+   * The only header whose dialog may be complete (approvable from the phone),
+   * or null when none may be. A region must show everything Approve accepts:
+   * Claude's file dialogs draw the path, content and diff above the "Do you
+   * want to create/edit…?" line, outside the region; opencode's Approve is
+   * Enter on whichever option is highlighted, and the highlight is colour
+   * only. Both stay Deny-only until a real capture proves otherwise.
+   */
+  approvableHeader: RegExp | null;
 }
 
 const DIALOGS: Record<AgentName, DialogShape> = {
@@ -80,6 +89,7 @@ const DIALOGS: Record<AgentName, DialogShape> = {
     headerLike: /Bash\s*command|Do\s+you\s+want\s+to\s+(?:create|edit|write|delete|make)\b/i,
     approveInput: "1",
     questionWithin: 6,
+    approvableHeader: /^\s*(?:⏺\s*)?Bash command\s*$/,
   },
   codex: {
     header: /^\s*Would you like to run the following command\?/,
@@ -87,6 +97,7 @@ const DIALOGS: Record<AgentName, DialogShape> = {
     option: /^\s*[❯›]?\s*1\.\s*Yes, proceed/,
     headerLike: /Would\s+you\s+like\s+to\s+run\s+the\s+following\s+command/i,
     approveInput: "y",
+    approvableHeader: /^\s*Would you like to run the following command\?/,
   },
   opencode: {
     header: /^\s*(?:△\s*)?Permission required/,
@@ -94,6 +105,7 @@ const DIALOGS: Record<AgentName, DialogShape> = {
     option: /^\s*Allow once/,
     headerLike: /Permission\s+required/i,
     approveInput: "\r",
+    approvableHeader: null,
   },
 };
 
@@ -110,7 +122,9 @@ export interface InterceptHit {
    * True only when the whole dialog is provably on the card: its header was
    * found at a line start, the region holds exactly one header, question and
    * option line, nothing header-like sits elsewhere in the text (apart from
-   * exact redraws), and it fits the card. Only a complete dialog may be
+   * exact redraws), it fits the card, and its header is one whose dialog
+   * shows everything Approve accepts (DialogShape.approvableHeader: Claude's
+   * Bash dialog, Codex's command dialog). Only a complete dialog may be
    * approved remotely.
    */
   complete: boolean;
@@ -298,6 +312,8 @@ export function analyzeDialog(agent: AgentName, normalized: string, trimmed = fa
 
   const count = (re: RegExp) => region.filter((line) => re.test(line.replace(/[ \t]+/g, " "))).length;
   const complete =
+    shape.approvableHeader !== null &&
+    shape.approvableHeader.test(lines[header]!) &&
     // A first line of a trimmed window may be the tail of a longer line.
     !(trimmed && header === 0) &&
     count(shape.header) + headers.filter((h) => h.kind === "inside").length === 1 &&

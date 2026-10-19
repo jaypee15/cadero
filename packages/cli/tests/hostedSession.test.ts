@@ -339,8 +339,14 @@ describe("HostedSession desk input vs terminal reports", () => {
   for (const [name, report] of [
     ["focus-in", "\u001b[I"],
     ["focus-out", "\u001b[O"],
-    ["SGR mouse", "\u001b[<0;10;5M"],
-    ["X10 mouse", "\u001b[M !!"],
+    // Mouse motion (button bit 32) and wheel (bit 64) arrive on their own
+    // whenever the pointer moves or scrolls over the terminal.
+    ["SGR mouse motion", "\u001b[<35;10;5M"],
+    ["SGR mouse drag", "\u001b[<32;10;5M"],
+    ["SGR mouse wheel", "\u001b[<64;10;5M"],
+    ["SGR mouse wheel down", "\u001b[<65;10;5M"],
+    ["X10 mouse motion", "\u001b[MC!!"],
+    ["X10 mouse wheel", "\u001b[M`!!"],
     ["cursor position report", "\u001b[24;80R"],
     ["DA1 reply", "\u001b[?62;4c"],
     ["DECRPM", "\u001b[?2004;2$y"],
@@ -363,6 +369,29 @@ describe("HostedSession desk input vs terminal reports", () => {
       expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
       // Let the agent consume its input before teardown, or the kill races the PTY write queue.
       await observer.until((c) => c.output().includes("key=["));
+      await new Promise((r) => setTimeout(r, 100));
+      session.kill();
+    });
+  }
+
+  // A click is a person: in opencode, clicking "Allow once" answers the dialog.
+  for (const [name, click] of [
+    ["SGR mouse press", "\u001b[<0;10;5M"],
+    ["SGR mouse release", "\u001b[<0;10;5m"],
+    ["SGR right-button press", "\u001b[<2;10;5M"],
+    ["X10 mouse press", "\u001b[M !!"],
+    ["X10 mouse release", "\u001b[M#!!"],
+  ] as const) {
+    it(`${name} from the desk terminal counts as desk input and clears the card`, async () => {
+      const events: ApprovalEvent[] = [];
+      const session = approvalSession("s_appr06", FAKE_CLAUDE, (e) => events.push(e));
+      session.start();
+      const observer = new RecordingClient();
+      session.observe(observer);
+      await observer.until(() => session.pendingApproval !== undefined);
+      session.deskWrite(click);
+      expect(session.pendingApproval).toBeUndefined();
+      expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
       await new Promise((r) => setTimeout(r, 100));
       session.kill();
     });
