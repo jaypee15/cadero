@@ -129,8 +129,12 @@ export class MobileSocket {
     decrypted.catch(() => undefined); // handled below, in order
     this.receiveChain = this.receiveChain
       .then(() => decrypted)
-      .then((event) => this.onEvent(event))
+      .then((event) => {
+        // A wrong key is terminal: frames queued behind it are dropped.
+        if (!this.reconnectDisabled) this.onEvent(event);
+      })
       .catch((err: unknown) => {
+        if (this.reconnectDisabled) return; // fatal already surfaced (or the relay refused us)
         if (err instanceof EnvelopeError && err.reason === "decryption_failed") {
           this.reconnectDisabled = true;
           this.opts.onFatal?.(err);
@@ -185,6 +189,9 @@ export class MobileSocket {
     // send() call order. The replay header is assigned at write time, so seq
     // order == wire order.
     const encrypted = encryptEnvelope(this.opts.roomId, this.opts.sessionKey, stamped);
+    // Rejects to the caller through `written`; until the chain reaches it,
+    // nothing else listens, and an unhandled rejection can kill the process.
+    encrypted.catch(() => undefined);
     const written = this.sendChain.then(async () => {
       const envelope = await encrypted;
       ws.send(

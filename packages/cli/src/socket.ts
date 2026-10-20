@@ -142,8 +142,12 @@ export class CaderoSocket {
     decrypted.catch(() => undefined); // handled below, in order
     this.receiveChain = this.receiveChain
       .then(() => decrypted)
-      .then((event) => this.eventHandler?.(event))
+      .then((event) => {
+        // A wrong key is terminal: frames queued behind it are dropped.
+        if (!this.reconnectDisabled) this.eventHandler?.(event);
+      })
       .catch((err: unknown) => {
+        if (this.reconnectDisabled) return; // fatal already surfaced (or the relay refused us)
         if (err instanceof EnvelopeError && err.reason === "decryption_failed") {
           // Wrong key is fatal: the pairing is broken. Surface, never hide.
           this.reconnectDisabled = true;
@@ -199,6 +203,9 @@ export class CaderoSocket {
     // phone, outlive) a later one. The replay header is assigned at write
     // time, so seq order == wire order.
     const encrypted = encryptEnvelope(this.opts.roomId, this.opts.sessionKey, stamped);
+    // Rejects to the caller through `written`; until the chain reaches it,
+    // nothing else listens, and an unhandled rejection can kill the process.
+    encrypted.catch(() => undefined);
     const written = this.sendChain.then(async () => {
       const envelope = await encrypted;
       ws.send(
