@@ -17,7 +17,7 @@ approve/deny controls for every action the agent wants to take.
   network. Your phone sends high-level intents; the daemon validates
   everything and only ever feeds your existing agent's stdin.
 - No auto-approval: every approval goes to your phone or your desk. The old
-  `.caderorc` `safeCommands` list no longer approves anything.
+  `.caderorc` `safeCommands` list is no longer read.
 
 ## Quickstart (self-host)
 
@@ -89,8 +89,8 @@ single-session QR flow; it is deprecated and will be removed.
   (create/edit/write/delete) and every opencode approval are Deny-only from
   the phone for now: their cards cannot show the full diff or which option
   Enter would pick. Answer those at your desk, or tap View terminal.
-- Nothing is approved automatically: `.caderorc` `safeCommands` no longer
-  auto-approves anything.
+- Nothing is approved automatically: `.caderorc` `safeCommands` is no longer
+  read.
 
 ## Configuration
 

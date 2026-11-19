@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { WireEvent } from "@cadero/protocol";
-import { AgentSession, type AgentSessionOptions } from "../src/session.js";
+import { AgentSession, LEGACY_APPROVE_DWELL_MS, type AgentSessionOptions } from "../src/session.js";
+import { PROMPT_HOLD_MS } from "../src/daemon/promptText.js";
 import { ScreenModel } from "../src/daemon/screen.js";
 import { fixtureOutput } from "./fixtures/replay.js";
 
@@ -394,6 +395,14 @@ beforeAll(() => {
   writeFileSync(join(dialogDir, "claude-bash"), fixtureOutput("claude-bash"));
   // Inputs: 0 prompt, 1 Enter, 2 Left (wraps to Reject), 3 Left: the dialog with Reject highlighted.
   writeFileSync(join(dialogDir, "opencode-reject"), fixtureOutput("opencode-bash-leftwrap", 3));
+  // opencode-bash inputs: 0 prompt, 1 Enter, 2 Right, 3 Left. Before input 2 the dialog shows
+  // "Allow once" highlighted; the rest moves the highlight away and back, superseding the card
+  // twice while the dialog never leaves the screen.
+  const allowOnce = fixtureOutput("opencode-bash", 2);
+  const movedAway = fixtureOutput("opencode-bash", 3);
+  writeFileSync(join(dialogDir, "opencode-first"), allowOnce);
+  writeFileSync(join(dialogDir, "opencode-away"), movedAway.slice(allowOnce.length));
+  writeFileSync(join(dialogDir, "opencode-back"), fixtureOutput("opencode-bash").slice(movedAway.length));
 });
 afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
 
@@ -404,9 +413,22 @@ const READY = "\u001b]0;fixture-done\u0007";
  * A fake agent that prints a real capture of its permission dialog (at 120x40), reads one key in
  * raw mode, then resets the screen as the real agent removes its dialog once answered.
  */
-function fakeAgent(dialog: string): string {
+function fakeAgent(dialog: string, after = "sleep 5"): string {
   return (
     `stty raw -echo; cat "${join(dialogDir, dialog)}"; printf '\\033]0;fixture-done\\007'; ` +
+    `k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"; printf '\\033ckey=[%s]\\r\\n' "$k"; ${after}`
+  );
+}
+
+/**
+ * Like fakeAgent, but after `seconds` the opencode dialog is replaced twice: the highlight moves
+ * away from "Allow once" and, a moment later, back. Each change is a new card.
+ */
+function swappingAgent(seconds: number): string {
+  return (
+    `stty raw -echo; cat "${join(dialogDir, "opencode-first")}"; sleep ${seconds}; ` +
+    `cat "${join(dialogDir, "opencode-away")}"; sleep 0.3; cat "${join(dialogDir, "opencode-back")}"; ` +
+    `printf '\\033]0;fixture-done\\007'; ` +
     `k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"; printf '\\033ckey=[%s]\\r\\n' "$k"; sleep 5`
   );
 }
@@ -439,17 +461,32 @@ function dialogSession(
   });
 }
 
-function intercepts(socket: FakeSocket): Array<{ agent: string; reason: string; command: string }> {
-  return socket.sent
-    .filter((e) => e.event === "INTERCEPT_REQUIRED")
-    .map((e) => e.payload as { agent: string; reason: string; command: string });
+interface Intercept {
+  agent: string;
+  reason: string;
+  command: string;
+  approval_id?: string;
+  complete?: boolean;
 }
 
-function resolve(socket: FakeSocket, decision: "APPROVE" | "DENY", input_payload: string | null = null): void {
+function intercepts(socket: FakeSocket): Intercept[] {
+  return socket.sent.filter((e) => e.event === "INTERCEPT_REQUIRED").map((e) => e.payload as Intercept);
+}
+
+/**
+ * The phone's answer. By default it names the last intercept it was sent, as current phones do;
+ * `approval_id: undefined` is an older phone that names none.
+ */
+function resolve(
+  socket: FakeSocket,
+  decision: "APPROVE" | "DENY",
+  opts: { input_payload?: string | null; approval_id?: string } = { approval_id: intercepts(socket).at(-1)?.approval_id },
+): void {
+  const { input_payload = null, approval_id } = opts;
   socket.handler!({
     event: "RESOLVE_INTERCEPT",
     meta: { session_id: "sess_1" },
-    payload: { decision, input_payload },
+    payload: { decision, input_payload, ...(approval_id === undefined ? {} : { approval_id }) },
   } as WireEvent);
 }
 
@@ -470,8 +507,14 @@ describe("AgentSession approvals from the rendered screen", () => {
     const session = dialogSession("claude", fakeAgent("claude-write"), socket);
     session.start();
     await dialogReady(session, socket);
-    expect(intercepts(socket).at(-1)).toEqual({ agent: "claude", reason: "EXECUTE_COMMAND", command: "Create a.txt" });
-    resolve(socket, "APPROVE", "n\r");
+    expect(intercepts(socket).at(-1)).toEqual({
+      agent: "claude",
+      reason: "EXECUTE_COMMAND",
+      command: "Create a.txt",
+      approval_id: expect.any(String),
+      complete: true,
+    });
+    resolve(socket, "APPROVE", { input_payload: "n\r", approval_id: intercepts(socket).at(-1)!.approval_id });
     await socket.until(() => socket.joined().includes("key=["));
     expect(socket.joined()).toContain("key=[31]");
     session.stop();
@@ -608,7 +651,90 @@ describe("AgentSession approvals from the rendered screen", () => {
   }, 10000);
 });
 
+describe("AgentSession answers name the dialog they answer", () => {
+  it("an answer naming another dialog writes nothing; naming the one on screen writes its key", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    resolve(socket, "APPROVE", { approval_id: "a_stale" });
+    resolve(socket, "DENY", { approval_id: "a_stale" });
+    await pause(300);
+    expect(socket.joined()).not.toContain("key=[");
+    resolve(socket, "APPROVE");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[31]");
+    session.stop();
+  }, 10000);
+
+  it("an older phone's APPROVE is refused right after the dialog was replaced, and written once it has been shown long enough", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("opencode", swappingAgent(0.5), socket);
+    session.start();
+    await socket.until(() => intercepts(socket).length > 0);
+    const first = intercepts(socket)[0].approval_id;
+    await dialogReady(session, socket);
+    const current = intercepts(socket).at(-1)!;
+    expect(current.approval_id).not.toBe(first);
+    expect(current.complete).toBe(true);
+    const shownAt = Date.now();
+    // The tap was aimed at the dialog that was just replaced.
+    resolve(socket, "APPROVE", { approval_id: undefined });
+    await pause(300);
+    expect(socket.joined()).not.toContain("key=[");
+    await pause(Math.max(0, LEGACY_APPROVE_DWELL_MS + 100 - (Date.now() - shownAt)));
+    resolve(socket, "APPROVE", { approval_id: undefined });
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[0d]");
+    session.stop();
+  }, 10000);
+
+  it("an older phone may always deny", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    resolve(socket, "DENY", { approval_id: undefined });
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[1b]");
+    session.stop();
+  }, 10000);
+
+  it("a superseding dialog keeps the original denial deadline", async () => {
+    const socket = new FakeSocket();
+    (socket as { close?: () => void }).close = vi.fn();
+    const session = dialogSession("opencode", swappingAgent(1.2), socket, { interceptTimeoutMs: 2000 });
+    session.start();
+    await socket.until(() => intercepts(socket).length > 0);
+    const raisedAt = Date.now();
+    const first = intercepts(socket)[0].approval_id;
+    await socket.until(() => socket.joined().includes("intercept timed out"), 6000);
+    const elapsed = Date.now() - raisedAt;
+    // Superseded about 1.2 s and 1.5 s in; a reset deadline would have fired about 3.5 s after the first.
+    expect(intercepts(socket).some((i) => i.approval_id !== first)).toBe(true);
+    expect(elapsed).toBeLessThan(2700);
+    session.stop();
+  }, 10000);
+});
+
 describe("AgentSession phone prompts", () => {
+  it("holds back a phone prompt right after a dialog closes", async () => {
+    const socket = new FakeSocket();
+    const reader = `stty sane; while read -r line; do printf 'prompted:[%s]\\n' "$line"; done`;
+    const session = dialogSession("claude", fakeAgent("claude-bash", reader), socket);
+    session.start();
+    await dialogReady(session, socket);
+    resolve(socket, "APPROVE");
+    await socket.until(() => socket.joined().includes("key=[31]"));
+    prompt(socket, "too-soon");
+    await pause(PROMPT_HOLD_MS + 200);
+    expect(socket.joined()).not.toContain("prompted:[too-soon]");
+    prompt(socket, "later");
+    await socket.until(() => socket.joined().includes("prompted:[later]"));
+    expect(socket.joined()).not.toContain("prompted:[too-soon]");
+    session.stop();
+  }, 10000);
+
   it("refuses a phone prompt while a dialog is on screen", async () => {
     const socket = new FakeSocket();
     const session = dialogSession("claude", fakeAgent("claude-bash"), socket);

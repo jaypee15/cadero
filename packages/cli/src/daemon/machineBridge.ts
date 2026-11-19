@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import type { WireEvent } from "@cadero/protocol";
 import type { HostedClient, HostedSession } from "./hostedSession.js";
 import type { PendingApproval } from "./approvals.js";
-import { sanitizePrompt } from "./promptText.js";
+import { PROMPT_HOLD_MS, PROMPT_SETTLE_MS, sanitizePrompt } from "./promptText.js";
 import type { DaemonChange } from "./server.js";
 
 export interface BridgeSocket {
@@ -24,10 +24,6 @@ export interface MachineBridgeOptions {
   log?: (line: string) => void;
   now?: () => number;
 }
-
-const PROMPT_HOLD_MS = 2000;
-/** How long a phone prompt waits for the session's screen to catch up with its output. */
-const PROMPT_SETTLE_MS = 1000;
 
 /**
  * The daemon's one encrypted link to the phone: every hosted session is

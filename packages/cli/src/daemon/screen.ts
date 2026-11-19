@@ -19,6 +19,32 @@ function cellCount(n: number): number {
   return Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 1;
 }
 
+/**
+ * Renders a chunk of PTY output, then calls `onFrame` once it is parsed. xterm parses writes in
+ * order and resolves them in order, so frames run in output order. A frame that ends inside a
+ * synchronized update is skipped: the agent is mid-repaint and the screen is not what the user
+ * will see. Never throws or rejects: the output has already been delivered, and a detection bug
+ * must not escape into the node-pty callback.
+ */
+export function feedScreen(screen: ScreenModel, chunk: string, onFrame: () => void): void {
+  let parsed: Promise<void>;
+  try {
+    parsed = screen.write(chunk);
+  } catch {
+    return; // no card; the dialog is still on the desk screen
+  }
+  parsed.then(
+    () => {
+      try {
+        if (!screen.inSyncUpdate()) onFrame();
+      } catch {
+        // no card is raised; the dialog is still on the desk screen
+      }
+    },
+    () => undefined,
+  );
+}
+
 /** What the user would see in the session's terminal right now. */
 export interface ScreenSnapshot {
   cols: number;

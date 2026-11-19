@@ -1,6 +1,6 @@
 import type { AgentName } from "../agents.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
-import { ScreenModel } from "./screen.js";
+import { feedScreen, ScreenModel } from "./screen.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
 import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
@@ -99,7 +99,10 @@ export class HostedSession {
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
       for (const observer of [...this.observers]) this.deliver(observer, { t: "output", data: chunk }, this.observers);
       // After delivery: a detection bug must never drop output or throw out of node-pty.
-      this.feedScreen(screen, chunk);
+      feedScreen(screen, chunk, () => {
+        // Writes still being parsed at exit settle afterwards; nothing is analysed then.
+        if (!this.exited) this.watcher?.frame();
+      });
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
@@ -115,32 +118,6 @@ export class HostedSession {
       screen.dispose();
       this.opts.onExit?.(code);
     });
-  }
-
-  /**
-   * Renders a chunk, then analyses the screen once it is parsed. xterm parses writes in order and
-   * resolves them in order, so frames run in output order. A frame that ends inside a
-   * synchronized update is skipped: the agent is mid-repaint and the screen is not what the user
-   * will see. Nothing here may throw or reject: output has already been delivered.
-   */
-  private feedScreen(screen: ScreenModel, chunk: string): void {
-    let parsed: Promise<void>;
-    try {
-      parsed = screen.write(chunk);
-    } catch {
-      return; // no card; the dialog is still on the desk screen
-    }
-    parsed.then(
-      () => {
-        if (this.exited) return;
-        try {
-          if (!screen.inSyncUpdate()) this.watcher?.frame();
-        } catch {
-          // no card is raised; the dialog is still on the desk screen
-        }
-      },
-      () => undefined,
-    );
   }
 
   attach(client: HostedClient, cols: number, rows: number): void {

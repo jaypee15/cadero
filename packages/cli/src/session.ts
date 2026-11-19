@@ -1,9 +1,9 @@
 import type { WireEvent } from "@cadero/protocol";
 import { createPtySession, type PtySession } from "./pty.js";
 import type { AgentName } from "./agents.js";
-import { ApprovalWatcher } from "./daemon/approvals.js";
-import { sanitizePrompt } from "./daemon/promptText.js";
-import { ScreenModel } from "./daemon/screen.js";
+import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./daemon/approvals.js";
+import { PROMPT_HOLD_MS, PROMPT_SETTLE_MS, sanitizePrompt } from "./daemon/promptText.js";
+import { feedScreen, ScreenModel } from "./daemon/screen.js";
 
 /** Spec §6: an intercept with no mobile response is denied after 15 minutes. */
 export const INTERCEPT_TIMEOUT_MS = 900000;
@@ -15,8 +15,12 @@ export const INTERCEPT_TIMEOUT_MS = 900000;
  */
 export const INTERCEPT_REEMIT_MS = 3000;
 
-/** How long a phone prompt waits for the screen to catch up with the agent's output. */
-const PROMPT_SETTLE_MS = 1000;
+/**
+ * An older phone answers without an approval_id, so its tap cannot name the dialog it saw. Its
+ * APPROVE is honoured only once the pending dialog has been on the phone this long: a dialog that
+ * just replaced another cannot be approved by a tap aimed at the one before.
+ */
+export const LEGACY_APPROVE_DWELL_MS = 1500;
 
 export interface AgentSessionOptions {
   agent: AgentName;
@@ -57,8 +61,10 @@ export class AgentSession {
   private pty: PtySession | undefined;
   private screen: ScreenModel | undefined;
   private watcher: ApprovalWatcher | undefined;
-  /** The dialog on screen that the phone was told about (INTERCEPT_REQUIRED carries no id). */
-  private pending: { id: string; command: string } | undefined;
+  /** The dialog on screen that the phone was told about, and when it was raised. */
+  private pending: (PendingApproval & { since: number }) | undefined;
+  /** When the last dialog left the screen: phone prompts are held back for a while after. */
+  private clearedAt = -Infinity;
   private exited = false;
   private timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   private reemitTimer: ReturnType<typeof setInterval> | undefined;
@@ -87,8 +93,8 @@ export class AgentSession {
       screen: () => screen.snapshot(),
       settled: () => screen.settled(),
       write: (data) => this.pty?.write(data),
-      onPending: (approval) => this.raiseIntercept(approval.id, approval.command),
-      onCleared: (id) => this.clearIntercept(id),
+      onPending: (approval) => this.raiseIntercept(approval),
+      onCleared: (id, outcome) => this.clearIntercept(id, outcome),
     });
     this.pty.onData((chunk) => {
       if (this.exited) return;
@@ -96,7 +102,10 @@ export class AgentSession {
       this.opts.onLocalOutput?.(chunk);
       this.sendTerminal(chunk);
       // After forwarding: a detection bug must never drop output or throw out of node-pty.
-      this.feedScreen(screen, chunk);
+      feedScreen(screen, chunk, () => {
+        // Writes still being parsed at exit settle afterwards; nothing is analysed then.
+        if (!this.exited) this.watcher?.frame();
+      });
     });
     this.pty.onExit((code) => void this.handleExit(code));
     this.opts.socket.onEvent((event) => this.handleRemote(event));
@@ -110,50 +119,38 @@ export class AgentSession {
     this.pty = undefined;
   }
 
-  /**
-   * Renders a chunk, then analyses the screen once it is parsed (in output order). A frame that
-   * ends inside a synchronized update is skipped: the agent is mid-repaint. Never throws.
-   */
-  private feedScreen(screen: ScreenModel, chunk: string): void {
-    let parsed: Promise<void>;
-    try {
-      parsed = screen.write(chunk);
-    } catch {
-      return; // no intercept; the dialog is still on the operator's screen
-    }
-    parsed.then(
-      () => {
-        if (this.exited) return;
-        try {
-          if (!screen.inSyncUpdate()) this.watcher?.frame();
-        } catch {
-          // no intercept is raised; the dialog is still on the operator's screen
-        }
-      },
-      () => undefined,
-    );
-  }
-
   /** A dialog appeared on screen, or the one on screen changed and supersedes the last. */
-  private raiseIntercept(id: string, command: string): void {
+  private raiseIntercept(approval: PendingApproval): void {
     // Never auto-approve: every dialog goes to the phone.
-    this.pending = { id, command };
+    this.pending = { ...approval, since: Date.now() };
     this.armInterceptTimers();
-    this.sendIntercept(command);
+    this.sendIntercept(this.pending);
   }
 
-  /** The dialog was answered, superseded, or left the screen (answered at the desk or by the agent). */
-  private clearIntercept(id: string): void {
+  /**
+   * The dialog was answered, left the screen (answered at the desk or by the agent), or was
+   * superseded ("ended": a new dialog is raised right after, in the same frame). A superseding
+   * dialog keeps the original denial deadline; only a dialog that is gone resets it.
+   */
+  private clearIntercept(id: string, outcome: ApprovalOutcome): void {
     if (this.pending?.id !== id) return;
     this.pending = undefined;
-    this.clearInterceptTimers();
+    this.clearedAt = Date.now();
+    this.clearReEmitTimer();
+    if (outcome !== "ended") this.clearInterceptTimeout();
   }
 
-  private sendIntercept(command: string): void {
+  private sendIntercept(approval: PendingApproval): void {
     this.trySend({
       event: "INTERCEPT_REQUIRED",
       meta: { session_id: this.opts.sessionId },
-      payload: { agent: this.opts.agent, reason: "EXECUTE_COMMAND", command: command.slice(0, 500) },
+      payload: {
+        agent: this.opts.agent,
+        reason: "EXECUTE_COMMAND",
+        command: approval.command.slice(0, 500),
+        approval_id: approval.id,
+        complete: approval.complete,
+      },
     });
   }
 
@@ -172,12 +169,19 @@ export class AgentSession {
       return;
     }
     if (event.event === "RESOLVE_INTERCEPT") {
-      if (!this.pending) return; // stray resolution: nothing to resolve
-      // The watcher writes only the dialog's own keys (a phone-supplied input_payload would be
-      // arbitrary keystrokes), and only if the settled screen still shows that dialog, complete
-      // for APPROVE. A refused answer leaves the intercept pending and re-emitted.
+      const pending = this.pending;
+      if (!pending) return; // stray resolution: nothing to resolve
+      const { decision, approval_id: answered } = event.payload;
+      // An older phone names no dialog: its APPROVE may be aimed at one this dialog just replaced.
+      if (answered === undefined && decision === "APPROVE" && Date.now() - pending.since < LEGACY_APPROVE_DWELL_MS) {
+        return;
+      }
+      // The watcher answers only the named dialog (a superseded id is refused), writes only that
+      // dialog's own keys (a phone-supplied input_payload would be arbitrary keystrokes), and
+      // only if the settled screen still shows it, complete for APPROVE. A refused answer leaves
+      // the intercept pending and re-emitted.
       try {
-        this.watcher?.answer(this.pending.id, event.payload.decision);
+        this.watcher?.answer(answered ?? pending.id, decision);
       } catch {
         // an analysis failure refuses the answer: nothing is written
       }
@@ -216,6 +220,8 @@ export class AgentSession {
       if (!screen || !(await screen.whenSettled(PROMPT_SETTLE_MS))) return;
       // Re-checked in the same turn as the write: nothing can arrive in between.
       if (this.exited || !screen.settled() || this.pending) return;
+      // Right after a dialog closes, the prompt's Enter or digit could answer the next one.
+      if (Date.now() - this.clearedAt < PROMPT_HOLD_MS) return;
       // The screen is the primary gate: a dialog can be drawn with no intercept pending (answered
       // but not yet repainted). An analysis failure counts as a dialog.
       if (this.watcher?.dialogOnScreen() ?? true) return;
@@ -251,29 +257,32 @@ export class AgentSession {
   }
 
   private armInterceptTimers(): void {
-    this.clearInterceptTimers();
-    // Denial deadline (spec §6)…
+    this.clearReEmitTimer();
+    // Denial deadline (spec §6), counted from the first of a run of superseding dialogs…
     const ms = this.opts.interceptTimeoutMs ?? INTERCEPT_TIMEOUT_MS;
-    this.timeoutTimer = setTimeout(() => {
-      void (async () => {
-        if (!this.pending) return;
-        this.clearInterceptTimers();
-        this.pending = undefined;
-        this.pty?.write("\u001b");
-        const seconds = Math.round(ms / 1000);
-        await this.trySend({
-          event: "TERMINAL_DATA",
-          meta: { session_id: this.opts.sessionId },
-          payload: {
-            chunk: `\n[intercept timed out after ${seconds}s; command denied — session ending]\n`,
-          },
-        });
-        this.opts.onError?.("intercept timed out; command denied; session ending");
-        const socket = this.opts.socket as { close?: () => void };
-        if (typeof socket.close === "function") void socket.close();
-        this.stop();
-      })();
-    }, ms);
+    if (!this.timeoutTimer) {
+      this.timeoutTimer = setTimeout(() => {
+        void (async () => {
+          if (!this.pending) return;
+          this.clearInterceptTimers();
+          this.pending = undefined;
+          this.clearedAt = Date.now();
+          this.pty?.write("\u001b");
+          const seconds = Math.round(ms / 1000);
+          await this.trySend({
+            event: "TERMINAL_DATA",
+            meta: { session_id: this.opts.sessionId },
+            payload: {
+              chunk: `\n[intercept timed out after ${seconds}s; command denied — session ending]\n`,
+            },
+          });
+          this.opts.onError?.("intercept timed out; command denied; session ending");
+          const socket = this.opts.socket as { close?: () => void };
+          if (typeof socket.close === "function") void socket.close();
+          this.stop();
+        })();
+      }, ms);
+    }
     // …and the periodic re-send that lets a late-joining phone see the
     // pending intercept (the relay replays nothing).
     const reemit = this.opts.interceptReEmitMs ?? INTERCEPT_REEMIT_MS;
@@ -282,7 +291,7 @@ export class AgentSession {
         this.clearReEmitTimer();
         return;
       }
-      this.sendIntercept(this.pending.command);
+      this.sendIntercept(this.pending);
     }, reemit);
   }
 
