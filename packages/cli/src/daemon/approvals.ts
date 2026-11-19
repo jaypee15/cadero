@@ -27,6 +27,11 @@ export interface ApprovalWatcherOptions {
   write(data: string): void;
   onPending(approval: PendingApproval): void;
   onCleared(id: string, outcome: ApprovalOutcome): void;
+  /**
+   * False while output is delivered but not yet parsed, or mid synchronized update: the screen
+   * may then lag behind what the desk shows. Answers are refused until it is true. Default: true.
+   */
+  settled?: () => boolean;
   newId?: () => string;
 }
 
@@ -93,6 +98,8 @@ export class ApprovalWatcher {
    */
   answer(id: string, decision: "APPROVE" | "DENY"): boolean {
     if (this.ended || !this.pending || this.pending.id !== id) return false;
+    // A newer dialog's bytes may be on the desk already but not on this screen yet.
+    if (!(this.opts.settled?.() ?? true)) return false;
     // The screen may have changed since the last analysed frame; re-read it now.
     const dialog = analyzeScreen(this.opts.agent, this.opts.screen());
     if (!dialog || dialogKey(dialog) !== this.pending.key) return false;
@@ -106,6 +113,16 @@ export class ApprovalWatcher {
       // A closed PTY: the agent is gone and its exit clears everything.
     }
     return true;
+  }
+
+  /**
+   * Whether any dialog of this agent is drawn now, pending or not. A dialog can be on screen
+   * with no card (already answered, or redrawn identically without an analysed gap), and text
+   * typed into it would answer it.
+   */
+  dialogOnScreen(): boolean {
+    if (this.ended) return false;
+    return analyzeScreen(this.opts.agent, this.opts.screen()) !== null;
   }
 
   /** The agent exited: nothing on its screen can be answered any more. */

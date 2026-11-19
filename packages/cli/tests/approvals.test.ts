@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "../src/daemon/approvals.js";
 import { ScreenModel } from "../src/daemon/screen.js";
 import { analyzeScreen } from "../src/daemon/screenDialogs.js";
-import { loadFixture, replay, type FixtureEvent } from "./fixtures/replay.js";
+import { fixtureOutput, loadFixture, replay, type FixtureEvent } from "./fixtures/replay.js";
 
 type Agent = "claude" | "codex" | "opencode";
 
@@ -24,6 +24,7 @@ function harness(agent: Agent) {
       screenComplete.push(analyzeScreen(agent, model!.snapshot())?.complete ?? false);
     },
     onCleared: (id, outcome) => cleared.push([id, outcome]),
+    settled: () => model!.idle() && !model!.inSyncUpdate(),
     newId: () => `a_${++n}`,
   });
   /** One frame per parsed write and none inside a synchronized update, as HostedSession does. */
@@ -224,6 +225,58 @@ describe("ApprovalWatcher answers", () => {
     expect(h.written).toEqual([]);
     h.screen.dispose();
     blank.dispose();
+  });
+
+  it("the answer race: bytes delivered but not yet parsed refuse the answer", async () => {
+    const h = await play("claude-bash", "claude");
+    const card = h.watcher.current!;
+    // Dialog B's bytes are on the desk already; xterm parses them on a later timer.
+    const parsing = h.screen.write(fixtureOutput("claude-write"));
+    expect(h.watcher.answer(card.id, "APPROVE")).toBe(false);
+    expect(h.watcher.answer(card.id, "DENY")).toBe(false);
+    expect(h.written).toEqual([]);
+    await parsing;
+    h.screen.dispose();
+  });
+
+  it("the answer race: an answer mid synchronized update is refused until the frame ends", async () => {
+    const h = await play("claude-bash", "claude");
+    const card = h.watcher.current!;
+    await h.screen.write("\u001b[?2026h");
+    expect(h.watcher.answer(card.id, "APPROVE")).toBe(false);
+    expect(h.written).toEqual([]);
+    await h.screen.write("\u001b[?2026l");
+    expect(h.watcher.answer(card.id, "APPROVE")).toBe(true);
+    expect(h.written).toEqual(["1"]);
+    h.screen.dispose();
+  });
+
+  it("dialogOnScreen follows the screen, whether or not a card is pending", async () => {
+    const h = await play("claude-bash", "claude");
+    expect(h.watcher.dialogOnScreen()).toBe(true);
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(true);
+    expect(h.watcher.current).toBeUndefined();
+    expect(h.watcher.dialogOnScreen()).toBe(true); // answered, still drawn
+    const blank = new ScreenModel(120, 40);
+    h.setScreen(blank);
+    expect(h.watcher.dialogOnScreen()).toBe(false);
+    h.screen.dispose();
+    blank.dispose();
+  });
+
+  it("trade-off: an identical dialog redrawn with no analysed gap raises no second card, but is still on screen", async () => {
+    const h = await play("claude-bash", "claude");
+    expect(h.watcher.answer("a_1", "APPROVE")).toBe(true);
+    // The dialog-free frames in between were never analysed (same parse slice or a sync update).
+    const again = await replay("claude-bash", () => {});
+    h.setScreen(again);
+    h.watcher.frame();
+    expect(h.pending).toHaveLength(1);
+    expect(h.watcher.current).toBeUndefined();
+    // So phone prompts are gated on the screen, not on the card.
+    expect(h.watcher.dialogOnScreen()).toBe(true);
+    h.screen.dispose();
+    again.dispose();
   });
 
   it("an answered dialog still on screen is not raised again; once it leaves, it can be", async () => {

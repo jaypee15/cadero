@@ -175,7 +175,9 @@ export class MachineBridge {
         session.answerApproval(event.payload.approval_id, event.payload.decision);
         return;
       case "EXECUTE_AGENT_PROMPT":
-        // A prompt typed into an open dialog would answer it.
+        // A prompt typed into an open dialog would answer it. The screen is the primary gate: a
+        // dialog can be drawn with no card (answered but not yet repainted, or redrawn unseen).
+        if (session.dialogOnScreen) return;
         if (session.pendingApproval) return;
         // Right after a dialog closes, a prompt's Enter or digit could answer the next one.
         if ((this.opts.now ?? Date.now)() - (this.clearedAt.get(session.id) ?? -Infinity) < PROMPT_HOLD_MS) return;

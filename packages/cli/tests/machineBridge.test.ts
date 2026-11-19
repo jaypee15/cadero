@@ -402,6 +402,35 @@ describe("MachineBridge approval hardening", () => {
     await bridge.stop();
   });
 
+  it("an answered dialog the agent leaves drawn blocks phone prompts, though no card is pending", async () => {
+    // This agent takes the key but never repaints: the dialog stays on screen. Its report goes
+    // below the dialog so the dialog itself is untouched.
+    const stays = `stty raw -echo; cat "$DIALOG"; while :; do k="$(${byte})"; [ -n "$k" ] || break; printf "\\033[36;1Hkey=[%s]" "$k"; done`;
+    let t = 1000;
+    const sessions = new Map<string, HostedSession>();
+    const socket = new FakeSocket();
+    let bridge!: MachineBridge;
+    const id = "s_appr02";
+    const session = claudeSession(id, stays, (event) => bridge.handleChange({ type: "approval", id, event }));
+    session.start();
+    cleanups.push(() => session.kill());
+    sessions.set(id, session);
+    bridge = new MachineBridge({ label: "M", socket, now: () => t, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
+    await bridge.start();
+    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
+    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
+    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: pending.payload.approval_id, decision: "APPROVE" } });
+    await until(() => socket.terminal(id).includes("key=[31]"));
+    expect(session.pendingApproval).toBeUndefined();
+    t += 5000; // well past the hold
+    socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "x" } });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(socket.terminal(id)).not.toContain("key=[78]");
+    expect(session.dialogOnScreen).toBe(true);
+    await bridge.stop();
+  });
+
   it("sends the full dialog again with every MACHINE_STATE while an approval is pending", async () => {
     const { bridge, socket, id, pending } = await setup(() => 0);
     const before = socket.sent.filter((e) => e.event === "APPROVAL_PENDING").length;

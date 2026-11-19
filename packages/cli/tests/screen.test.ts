@@ -105,6 +105,16 @@ describe("ScreenModel", () => {
     screen.dispose();
   });
 
+  it("is idle only when every write has been parsed", async () => {
+    const screen = new ScreenModel(20, 3);
+    expect(screen.idle()).toBe(true);
+    const parsing = screen.write("hello");
+    expect(screen.idle()).toBe(false);
+    await parsing;
+    expect(screen.idle()).toBe(true);
+    screen.dispose();
+  });
+
   it("resolves writes in the order they were made", async () => {
     const screen = new ScreenModel(20, 3);
     const order: number[] = [];

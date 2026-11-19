@@ -87,6 +87,7 @@ export class HostedSession {
     this.watcher = new ApprovalWatcher({
       agent: this.agent,
       screen: () => screen.snapshot(),
+      settled: () => screen.idle() && !screen.inSyncUpdate(),
       write: (data) => this.pty?.write(data),
       onPending: (approval) => this.emitApproval({ type: "pending", approval }),
       onCleared: (id, outcome) => this.emitApproval({ type: "cleared", id, outcome }),
@@ -237,6 +238,19 @@ export class HostedSession {
 
   get pendingApproval(): PendingApproval | undefined {
     return this.watcher?.current;
+  }
+
+  /**
+   * A dialog of the agent is drawn now, whether or not it has a card. Fails closed: an analysis
+   * error counts as a dialog, so phone prompts are refused rather than typed into one.
+   */
+  get dialogOnScreen(): boolean {
+    if (this.exited) return false;
+    try {
+      return this.watcher?.dialogOnScreen() ?? false;
+    } catch {
+      return true;
+    }
   }
 
   /** An analysis failure refuses the answer: nothing is written to the agent. */

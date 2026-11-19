@@ -101,6 +101,14 @@ export class ScreenModel {
     return { cols, rows, lines, bgAt, altScreen: buffer.type === "alternate" };
   }
 
+  /**
+   * True when every write has been parsed. Until then the PTY output already delivered to the
+   * desk may show more than the snapshot does.
+   */
+  idle(): boolean {
+    return this.queued.size === 0;
+  }
+
   /** True while the agent is between DECSET 2026 and DECRST 2026, i.e. mid-frame. */
   inSyncUpdate(): boolean {
     return this.term.modes.synchronizedOutputMode;
