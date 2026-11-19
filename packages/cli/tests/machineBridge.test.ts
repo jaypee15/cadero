@@ -77,6 +77,9 @@ class FakeSocket implements BridgeSocket {
       .map((e) => (e.event === "TERMINAL_DATA" ? e.payload.chunk : ""))
       .join("");
   }
+  refusalIds(sessionId: string): Array<string | undefined> {
+    return this.sent.flatMap((e) => (e.event === "PROMPT_REFUSED" && e.meta.session_id === sessionId ? [e.payload.prompt_id] : []));
+  }
   refusals(sessionId: string): string[] {
     return this.sent.flatMap((e) => (e.event === "PROMPT_REFUSED" && e.meta.session_id === sessionId ? [e.payload.reason] : []));
   }
@@ -509,9 +512,15 @@ describe("MachineBridge phone prompts", () => {
     sessions.set(id, session);
     bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
-    const prompt = (text: string) => socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: text } });
+    const prompt = (text: string, promptId?: string) =>
+      socket.receive({
+        event: "EXECUTE_AGENT_PROMPT",
+        meta: { session_id: id },
+        payload: { prompt: text, ...(promptId !== undefined ? { prompt_id: promptId } : {}) },
+      });
     const refusals = () => socket.refusals(id);
-    return { pty, session, bridge, prompt, refusals };
+    const refusalIds = () => socket.refusalIds(id);
+    return { pty, session, bridge, prompt, refusals, refusalIds };
   }
 
   it("a prompt arriving while a dialog's bytes are delivered but not yet parsed is not written", async () => {
@@ -590,6 +599,28 @@ describe("MachineBridge phone prompts", () => {
     await until(() => pty.writes.length === 5, 1000);
     expect(pty.writes.at(-1)).toBe("p7\r");
     expect(refusals()).toEqual(["queue-full", "queue-full"]);
+    await bridge.stop();
+  });
+
+  it("echoes each refused prompt's id and never types the id", async () => {
+    const { pty, session, bridge, prompt, refusals, refusalIds } = await setup();
+    const releases: Array<(settled: boolean) => void> = [];
+    session.whenSettled = () => new Promise<boolean>((resolve) => releases.push(resolve));
+    for (const n of [1, 2, 3, 4, 5]) prompt(`p${n}`, `id_${n}`);
+    prompt("p6"); // an older phone: no id
+    await new Promise((r) => setTimeout(r, 50));
+    expect(refusalIds()).toEqual(["id_5", undefined]);
+    await until(() => releases.length > 0, 1000);
+    releases.shift()!(false); // p1's wait times out
+    while (pty.writes.length < 3) {
+      await until(() => releases.length > 0, 1000);
+      releases.shift()!(true);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(refusals()).toEqual(["queue-full", "queue-full", "screen-busy"]);
+    expect(refusalIds()).toEqual(["id_5", undefined, "id_1"]);
+    expect(pty.writes).toEqual(["p2\r", "p3\r", "p4\r"]);
+    expect(pty.writes.join("")).not.toContain("id_");
     await bridge.stop();
   });
 

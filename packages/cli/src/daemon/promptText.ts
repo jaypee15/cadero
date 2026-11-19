@@ -4,7 +4,11 @@
  */
 export const PROMPT_HOLD_MS = 2000;
 
-/** Prompts in line per session (the one being delivered included); more are refused. */
+/**
+ * Prompts in line per session, counting the one being delivered (waiting up to
+ * PROMPT_SETTLE_MS) plus those queued behind it. A prompt arriving at the cap is refused
+ * with "queue-full" at once: a longer line would type prompts long after the user sent them.
+ */
 export const PROMPT_QUEUE_MAX = 4;
 
 /** How long a phone prompt waits for the session's screen to catch up with its output. */

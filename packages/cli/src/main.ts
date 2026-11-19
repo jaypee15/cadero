@@ -32,30 +32,45 @@ export interface RunOptions {
   stderr?: (line: string) => void;
   /** Override for the process.stdout.isTTY check (tests). */
   isTTY?: boolean;
-  /** Resolves once the user presses Enter (default: reads the terminal's stdin). */
-  waitForEnter?: () => Promise<void>;
+  /**
+   * Resolves once the user presses Enter (default: reads the terminal's stdin); "cancel"
+   * when they pressed Ctrl-C instead.
+   */
+  waitForEnter?: () => Promise<"continue" | "cancel" | void>;
 }
 
 /**
- * Resolves on the first Enter typed on `stdin`, or at end of input (Ctrl-D on an empty line):
- * either way the user is done looking at the QR. At once when stdin is not a terminal.
+ * Waits for the user to finish scanning: Enter or Ctrl-D continues, Ctrl-C cancels. At once
+ * ("continue") when stdin is not a terminal.
+ *
+ * The terminal is read raw for the wait. In cooked mode Ctrl-D makes Node end and destroy
+ * stdin, and the agent's desk terminal would then never get a keystroke; raw, Ctrl-D and
+ * Ctrl-C are plain bytes. The previous mode is restored and stdin paused afterwards, so the
+ * launcher can take the terminal over. A real end of input (the terminal went away) also
+ * continues.
  */
-function waitForEnterOn(stdin: TerminalIO["stdin"]): Promise<void> {
-  if (!stdin.isTTY) return Promise.resolve();
+function waitForEnterOn(stdin: TerminalIO["stdin"]): Promise<"continue" | "cancel"> {
+  if (!stdin.isTTY) return Promise.resolve("continue");
+  const wasRaw = (stdin as { isRaw?: boolean }).isRaw ?? false;
+  stdin.setRawMode?.(true);
   return new Promise((resolve) => {
-    const done = () => {
+    const finish = (outcome: "continue" | "cancel") => {
       stdin.off("data", onData);
-      stdin.off("end", done);
-      // Released so the launcher can take the terminal over.
+      stdin.off("end", onEnd);
+      stdin.setRawMode?.(wasRaw);
       stdin.pause();
-      resolve();
+      resolve(outcome);
     };
     const onData = (data: Buffer | string) => {
       const text = typeof data === "string" ? data : data.toString("utf8");
-      if (/[\r\n]/.test(text)) done();
+      // The first decisive key wins: Ctrl-C cancels; Enter (CR or LF) or Ctrl-D continues.
+      const key = /[\u0003\r\n\u0004]/.exec(text)?.[0];
+      if (key === undefined) return;
+      finish(key === "\u0003" ? "cancel" : "continue");
     };
+    const onEnd = () => finish("continue");
     stdin.on("data", onData);
-    stdin.on("end", done);
+    stdin.on("end", onEnd);
     stdin.resume();
   });
 }
@@ -345,7 +360,9 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
         if (tty) {
           // The agent's full-screen UI would wipe the QR before it is scanned.
           out("Press Enter once you've scanned the code…");
-          await (opts.waitForEnter ?? (() => waitForEnterOn(io.stdin)))();
+          const outcome = await (opts.waitForEnter ?? (() => waitForEnterOn(io.stdin)))();
+          // Ctrl-C at the wait: what it would have done in cooked mode (128 + SIGINT).
+          if (outcome === "cancel") return 130;
         }
       }
       err(

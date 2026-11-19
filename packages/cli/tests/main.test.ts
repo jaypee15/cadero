@@ -16,9 +16,19 @@ afterEach(() => {
   dir = undefined;
 });
 
-/** A terminal whose stdin the test types into (or closes, as Ctrl-D does). */
-function fakeTerminal(errs: string[]): { io: TerminalIO; stdin: PassThrough & { isTTY: boolean } } {
-  const stdin = Object.assign(new PassThrough(), { isTTY: true });
+type FakeStdin = PassThrough & { isTTY: boolean; isRaw: boolean; rawModes: boolean[]; setRawMode(mode: boolean): void };
+
+/** A terminal whose stdin the test types into (or closes), recording raw-mode switches. */
+function fakeTerminal(errs: string[]): { io: TerminalIO; stdin: FakeStdin } {
+  const stdin: FakeStdin = Object.assign(new PassThrough(), {
+    isTTY: true,
+    isRaw: false,
+    rawModes: [] as boolean[],
+    setRawMode(mode: boolean) {
+      stdin.isRaw = mode;
+      stdin.rawModes.push(mode);
+    },
+  });
   const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
   return { io: { stdin, stdout, stderr: (line) => errs.push(line) }, stdin };
 }
@@ -305,7 +315,7 @@ describe("runCli", () => {
   });
 
   describe("first-run start reading the terminal", () => {
-    async function firstRun(act: (stdin: PassThrough) => void) {
+    async function firstRun(act: (stdin: FakeStdin) => void, expectedCode = 127) {
       dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
       writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
       const fetchImpl = (async () =>
@@ -328,17 +338,48 @@ describe("runCli", () => {
       expect(lines.join("\n")).toContain("Press Enter once you've scanned the code");
       await new Promise((r) => setTimeout(r, 50));
       expect(settled).toBe(false);
+      // The wait reads keys raw: Ctrl-D and Ctrl-C arrive as bytes, never as end-of-input or SIGINT.
+      expect(stdin.isRaw).toBe(true);
       act(stdin);
-      expect(await run).toBe(127);
-      expect(errs.join("\n")).toContain("'claude' not found on PATH");
+      expect(await run).toBe(expectedCode);
+      return { stdin, errs };
     }
 
     it("Enter on the terminal ends the wait and starts the agent", async () => {
-      await firstRun((stdin) => stdin.write("\r"));
+      const { stdin, errs } = await firstRun((stdin) => stdin.write("\r"));
+      expect(errs.join("\n")).toContain("'claude' not found on PATH");
+      expect(stdin.rawModes).toEqual([true, false]);
     });
 
-    it("Ctrl-D (end of input) ends the wait and still starts the agent", async () => {
-      await firstRun((stdin) => stdin.end());
+    it("Ctrl-D ends the wait without ending the terminal, and the agent starts", async () => {
+      const { stdin, errs } = await firstRun((stdin) => stdin.write("\u0004"));
+      expect(errs.join("\n")).toContain("'claude' not found on PATH");
+      // Still usable by the agent's desk terminal.
+      expect(stdin.readableEnded).toBe(false);
+      expect(stdin.destroyed).toBe(false);
+      expect(stdin.rawModes).toEqual([true, false]);
+      expect(stdin.isPaused()).toBe(true);
+    });
+
+    it("Ctrl-C at the wait exits 130 without starting the agent", async () => {
+      const { stdin, errs } = await firstRun((stdin) => stdin.write("\u0003"), 130);
+      expect(errs.join("\n")).not.toContain("not found on PATH");
+      expect(errs.join("\n")).not.toContain("cadero start now runs");
+      expect(stdin.rawModes).toEqual([true, false]);
+    });
+
+    it("other keys do not end the wait", async () => {
+      const { stdin } = await firstRun((stdin) => {
+        stdin.write("abc");
+        setTimeout(() => stdin.write("\n"), 50);
+      });
+      expect(stdin.rawModes).toEqual([true, false]);
+    });
+
+    it("a genuine end of input (the terminal went away) still ends the wait", async () => {
+      const { stdin, errs } = await firstRun((stdin) => stdin.end());
+      expect(errs.join("\n")).toContain("'claude' not found on PATH");
+      expect(stdin.rawModes).toEqual([true, false]);
     });
   });
 
