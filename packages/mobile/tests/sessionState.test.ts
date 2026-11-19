@@ -34,6 +34,18 @@ describe("reduceSession", () => {
     expect(reduceSession(raised, { type: "RESOLVED" }).intercept).toBeNull();
   });
 
+  it("keeps the CLI's approval id and completeness when the intercept carries them", () => {
+    const raised = reduceSession(initial, {
+      type: "EVENT",
+      event: {
+        event: "INTERCEPT_REQUIRED",
+        meta: { session_id: "sess_1", timestamp: 42 },
+        payload: { agent: "opencode", reason: "EXECUTE_COMMAND", command: "ls", approval_id: "a_1", complete: false },
+      },
+    });
+    expect(raised.intercept).toEqual({ id: "sess_1:42", agent: "opencode", command: "ls", approvalId: "a_1", complete: false });
+  });
+
   it("ignores mobile-direction events", () => {
     const next = reduceSession(initial, {
       type: "EVENT",

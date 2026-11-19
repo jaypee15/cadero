@@ -400,11 +400,13 @@ export function createSessionStore(options: SessionStoreOptions = {}): SessionSt
     async resolve(decision) {
       const rt = runtimeFor(activeId ?? "");
       if (!rt?.socket || !rt.state.intercept) return;
+      const { id, approvalId } = rt.state.intercept;
       try {
         await rt.socket.send({
           event: "RESOLVE_INTERCEPT",
-          meta: { session_id: rt.state.intercept.id.split(":")[0] ?? "sess" },
-          payload: { decision, input_payload: null },
+          meta: { session_id: id.split(":")[0] ?? "sess" },
+          // Naming the dialog this card showed: the CLI refuses an answer for one that replaced it.
+          payload: { decision, input_payload: null, ...(approvalId !== undefined ? { approval_id: approvalId } : {}) },
         });
         rt.state = reduceSession(rt.state, { type: "RESOLVED" });
         commit();

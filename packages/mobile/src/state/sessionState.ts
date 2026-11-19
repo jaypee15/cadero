@@ -5,9 +5,14 @@ export type SessionPhase = "need-pairing" | "connecting" | "live" | "closed";
 export const GAP_MARKER = "\n[connection lost — output during the gap was not captured]\n";
 
 export interface InterceptState {
+  /** The phone's own key for this intercept (UI only). */
   id: string;
   agent: string;
   command: string;
+  /** The CLI's name for the dialog; echoed in the answer so it can never land on a newer one. */
+  approvalId?: string;
+  /** false: the CLI could not read the whole dialog, so the card is Deny-only. Older CLIs omit it. */
+  complete?: boolean;
 }
 
 export interface SessionState {
@@ -66,6 +71,8 @@ export function reduceSession(state: SessionState, action: SessionAction): Sessi
             id: `${event.meta.session_id}:${event.meta.timestamp ?? 0}`,
             agent: event.payload.agent,
             command: event.payload.command,
+            ...(event.payload.approval_id !== undefined ? { approvalId: event.payload.approval_id } : {}),
+            ...(event.payload.complete !== undefined ? { complete: event.payload.complete } : {}),
           },
         };
       }

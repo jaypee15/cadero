@@ -333,6 +333,22 @@ describe("createSessionStore (fake sockets)", () => {
     });
     await store.resolve("APPROVE");
     expect(snapshot(store).sessions[0].intercept).toBeNull();
+    // An older CLI named no dialog, so the answer names none either.
+    const answer = created[0].sent.find((s) => s.event === "RESOLVE_INTERCEPT")!;
+    expect(answer.payload).toEqual({ decision: "APPROVE", input_payload: null });
+  });
+
+  it("echoes the intercept's approval id in the answer", async () => {
+    const { store, created } = makeStore();
+    await store.addSession({ relay: "http://r", room: "room_aaaa", key: KEY_43 }, "tok");
+    created[0].opts.onEvent({
+      event: "INTERCEPT_REQUIRED",
+      meta: { session_id: "sess_1", timestamp: 42 },
+      payload: { agent: "claude", reason: "EXECUTE_COMMAND", command: "touch x", approval_id: "a_7", complete: true },
+    });
+    await store.resolve("DENY");
+    const answer = created[0].sent.find((s) => s.event === "RESOLVE_INTERCEPT")!;
+    expect(answer.payload).toEqual({ decision: "DENY", input_payload: null, approval_id: "a_7" });
   });
 
   it("sendResize reaches the active session's socket with the stored dimensions", async () => {

@@ -38,6 +38,21 @@ describe("InterceptOverlay", () => {
     expect(onDecision).toHaveBeenNthCalledWith(1, "APPROVE");
     expect(onDecision).toHaveBeenNthCalledWith(2, "DENY");
   });
+
+  it("is Deny-only, and says why, when the CLI could not read the whole dialog", () => {
+    const onDecision = vi.fn();
+    render(
+      <InterceptOverlay
+        intercept={{ id: "i", agent: "opencode", command: "touch x", approvalId: "a_1", complete: false }}
+        busy={false}
+        onDecision={onDecision}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(screen.getByText(/couldn't read the whole dialog/i)).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /deny/i }));
+    expect(onDecision).toHaveBeenCalledWith("DENY");
+  });
 });
 
 describe("PromptInput", () => {
