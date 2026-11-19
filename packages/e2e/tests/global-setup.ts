@@ -7,7 +7,7 @@
 // posture), so the CLI is spawned under a real PTY via node-pty and the
 // payload is captured from the PTY stream.
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,52 +56,53 @@ async function until(fn: () => boolean, purpose: string, log: () => string): Pro
   }
 }
 
-const STUB_CLAUDE = `#!/bin/bash
+const dialogFixtures = join(repoRoot, "packages", "cli", "tests", "fixtures", "dialogs");
+
+/**
+ * Everything the agent printed in a real PTY capture of its permission dialog (see
+ * packages/cli/tests/fixtures/dialogs). The CLI recognises dialogs only on the rendered screen,
+ * so the stubs print real agent bytes rather than hand-written look-alikes.
+ */
+function dialogBytes(name: string): string {
+  return readFileSync(join(dialogFixtures, `${name}.jsonl`), "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as { data?: string })
+    .map((ev) => ev.data ?? "")
+    .join("");
+}
+
+/**
+ * A line-oriented stub agent. "danger" draws the agent's real permission dialog (captured at
+ * 120x40, so the spec sizes the phone's terminal to match first), reads one key in raw mode and
+ * reports whether it was the agent's approve key; "size <n>" reports the PTY size.
+ */
+function stubAgent(dialogFile: string, approveHex: string): string {
+  return `#!/bin/bash
 printf "STUB-READY\\n"
 while IFS= read -r line; do
   if [[ "$line" == *"danger"* ]]; then
-    printf "rm -rf ./dist\\n"
-    printf "Do you want to proceed? [y/N]"
-    read -r -n 1 answer
-    if [[ "$answer" == "y" ]]; then printf "\\nAPPROVED-RESULT\\n"; else printf "\\nDENIED-RESULT\\n"; fi
+    stty raw -echo
+    cat "$(dirname "$0")/${dialogFile}"
+    k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"
+    # The agent removes its dialog once answered.
+    printf "\\033c"
+    stty sane
+    if [[ "$k" == "${approveHex}" ]]; then printf "APPROVED-RESULT\\n"; else printf "DENIED-RESULT:%s\\n" "$k"; fi
+  elif [[ "$line" == "size "* ]]; then
+    printf "SIZE[%s]:%s\\n" "\${line#size }" "$(stty size)"
   else
     printf "ECHO:%s\\n" "$line"
   fi
 done
 `;
+}
 
-// Replicates opencode 1.18.31's probe-captured permission dialog
-// ("permission": {"bash": "ask"}): Allow once (preselected) / Allow always /
-// Reject with "enter = confirm".
-const STUB_OPENCODE = `#!/bin/bash
-printf "STUB-READY\\n"
-while IFS= read -r line; do
-  if [[ "$line" == *"danger"* ]]; then
-    printf "△ Permission required\\n Shell command\\n \\$ echo rm -rf ./dist\\n Allow once  Allow always  Reject\\n ⇆ select enter confirm\\n"
-    read -r -n 1 answer
-    printf " approved:%s" "$answer"
-  else
-    printf "ECHO:%s\\n" "$line"
-  fi
-done
-`;
-
-// Replicates codex-cli 0.148.0's probe-captured trust dialog ("Yes, continue"
-// preselected; a bare Enter accepts).
-const STUB_CODEX = `#!/bin/bash
-printf "\\n You are in %s\\n Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt injection.\\n › 1. Yes, continue  2. No, quit  Press enter to continue\\n" "$PWD"
-read -r -n 1 k
-printf " trusted"
-printf "STUB-READY\\n"
-while IFS= read -r line; do
-  printf "ECHO:%s\\n" "$line"
-done
-`;
-
-const AGENT_STUBS: Record<string, string> = {
-  claude: STUB_CLAUDE,
-  opencode: STUB_OPENCODE,
-  codex: STUB_CODEX,
+const AGENT_STUBS: Record<string, { dialog: string; approveHex: string }> = {
+  // Approve keys (hex): Claude "1", opencode Enter on "Allow once", Codex "y".
+  claude: { dialog: "claude-bash", approveHex: "31" },
+  opencode: { dialog: "opencode-bash", approveHex: "0d" },
+  codex: { dialog: "codex-command", approveHex: "79" },
 };
 
 export default async function globalSetup(): Promise<() => Promise<void>> {
@@ -121,8 +122,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   mkdirSync(projectDir, { recursive: true });
   mkdirSync(stubDir, { recursive: true });
   writeFileSync(join(homeDir, ".cadero", "credentials.json"), JSON.stringify({ githubToken: token }));
-  for (const [agent, stub] of Object.entries(AGENT_STUBS)) {
-    writeFileSync(join(stubDir, agent), stub, { mode: 0o755 });
+  for (const [agent, { dialog, approveHex }] of Object.entries(AGENT_STUBS)) {
+    writeFileSync(join(stubDir, `${dialog}.dialog`), dialogBytes(dialog));
+    writeFileSync(join(stubDir, agent), stubAgent(`${dialog}.dialog`, approveHex), { mode: 0o755 });
   }
 
   const redis = new Redis("redis://127.0.0.1:6379", { maxRetriesPerRequest: 3 });
