@@ -1,5 +1,5 @@
 // packages/mobile/src/state/machineStore.ts
-import { importSessionKey, type MachineSession, type WireEvent } from "@cadero/protocol";
+import { importSessionKey, type MachineSession, type PromptRefused, type WireEvent } from "@cadero/protocol";
 import { MobileSocket } from "../realtime/socket";
 import type { PairingInput, SocketFactory, SocketLike, TerminalSink } from "./sessionStore";
 import { createIndexedDbMachineStorage, type MachineStorage, type StoredMachine } from "./machineStorage";
@@ -27,6 +27,32 @@ export function canApprove(approval: MachineApproval | null): boolean {
   return approval !== null && approval.complete && approval.prompt !== null;
 }
 
+export type PromptRefusalReason = PromptRefused["payload"]["reason"];
+
+/**
+ * A prompt this phone sent that the daemon did not type (a dialog was open or had just
+ * closed, the screen was still catching up, or too many prompts were waiting). `seq` tells
+ * one refusal from the next, even of the same text for the same reason.
+ */
+export interface RefusedPrompt {
+  reason: PromptRefusalReason;
+  prompt: string;
+  seq: number;
+}
+
+/** The one-line notice shown under the prompt input for a refusal. */
+export function refusedPromptText(reason: PromptRefusalReason): string {
+  switch (reason) {
+    case "approval-pending":
+      return "Not sent — answer the approval first";
+    case "queue-full":
+      return "Not sent — too many prompts waiting";
+    case "approval-just-cleared":
+    case "screen-busy":
+      return "Not sent — try again in a moment";
+  }
+}
+
 export interface MachineSessionView {
   id: string;
   agent: MachineSession["agent"];
@@ -38,6 +64,7 @@ export interface MachineSessionView {
   endedReason?: string;
   terminal: string;
   approval: MachineApproval | null;
+  refusedPrompt: RefusedPrompt | null;
 }
 
 export interface MachineView {
@@ -105,6 +132,11 @@ interface MachineRuntime {
   reason?: string;
   sessions: Map<string, MachineSessionView>;
   socket: SocketLike | null;
+  /**
+   * Per session, the last prompt this phone sent and has not had refused. Every phone in the
+   * room hears every PROMPT_REFUSED; only one with a prompt out claims it.
+   */
+  promptsOut: Map<string, string>;
   offlineTimer?: ReturnType<typeof setTimeout>;
   silenceTimer?: ReturnType<typeof setTimeout>;
 }
@@ -126,6 +158,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
   let restoring: Promise<void> | null = null;
   // One answer at a time: a double tap must not send twice.
   let answering = false;
+  let refusalSeq = 0;
 
   function commit(): void {
     snapshot = {
@@ -248,6 +281,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         ended: false,
         terminal: known?.terminal ?? "",
         approval,
+        refusedPrompt: known?.refusedPrompt ?? null,
       });
     }
     for (const session of rt.sessions.values()) {
@@ -267,6 +301,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       case "SESSION_ENDED":
       case "APPROVAL_PENDING":
       case "APPROVAL_CLEARED":
+      case "PROMPT_REFUSED":
         return true;
       case "HEARTBEAT":
         // The daemon bridge's socket heartbeats as "machine"; phones use
@@ -311,6 +346,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         session.ended = true;
         session.endedReason = event.payload.reason;
         session.approval = null;
+        rt.promptsOut.delete(session.id);
         break;
       }
       case "APPROVAL_PENDING": {
@@ -337,6 +373,14 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         // A clear for an older dialog must not drop a newer one.
         if (!session || session.approval?.id !== event.payload.approval_id) return;
         session.approval = null;
+        break;
+      }
+      case "PROMPT_REFUSED": {
+        const session = rt.sessions.get(event.meta.session_id);
+        const prompt = rt.promptsOut.get(event.meta.session_id);
+        if (!session || session.ended || prompt === undefined) return;
+        rt.promptsOut.delete(session.id);
+        session.refusedPrompt = { reason: event.payload.reason, prompt, seq: (refusalSeq += 1) };
         break;
       }
       default:
@@ -447,7 +491,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
             }
             continue;
           }
-          const rt: MachineRuntime = { stored, phase: "signed-out", sessions: new Map(), socket: null };
+          const rt: MachineRuntime = { stored, phase: "signed-out", sessions: new Map(), socket: null, promptsOut: new Map() };
           runtimes.set(stored.roomId, rt);
           if (token) void connect(rt, token).catch(() => undefined);
         }
@@ -479,6 +523,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         phase: "connecting",
         sessions: new Map(),
         socket: null,
+        promptsOut: new Map(),
       };
       runtimes.set(parsed.room, rt);
       persist();
@@ -529,6 +574,12 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       const rt = runtimes.get(active.roomId);
       const session = rt?.sessions.get(active.sessionId);
       if (!rt || !session || session.ended || rt.phase !== "online" || !rt.socket) return;
+      rt.promptsOut.set(session.id, prompt);
+      // A new attempt: the previous refusal's notice no longer applies.
+      if (session.refusedPrompt) {
+        session.refusedPrompt = null;
+        commit();
+      }
       await rt.socket.send({
         event: "EXECUTE_AGENT_PROMPT",
         meta: { session_id: session.id },

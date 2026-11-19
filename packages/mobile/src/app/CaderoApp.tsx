@@ -9,7 +9,7 @@ import {
   defaultSessionStore,
   type SessionStore,
 } from "../state/sessionStore";
-import { defaultMachineStore, type MachineStore } from "../state/machineStore";
+import { defaultMachineStore, refusedPromptText, type MachineStore } from "../state/machineStore";
 import { TerminalView, type TerminalApi } from "../components/TerminalView";
 import { InterceptOverlay } from "../components/InterceptOverlay";
 import { interceptKey } from "../state/sessionState";
@@ -43,6 +43,7 @@ export function CaderoApp({
     activeMachine?.sessions.find((s) => s.id === machineSnap.active!.sessionId) ?? null;
   const machineMode = activeMachineSession !== null;
   const machineApproval = activeMachineSession?.approval ?? null;
+  const refusedPrompt = activeMachineSession?.refusedPrompt ?? null;
   // The approval whose card the user minimized to look at the terminal. Per
   // id, so a new dialog always shows its card; minimizing never answers.
   const [minimizedApproval, setMinimizedApproval] = useState<string | null>(null);
@@ -533,6 +534,8 @@ export function CaderoApp({
         <PromptInput
           disabled={machineMode ? viewPhase !== "live" || machineApproval !== null : active?.intercept !== null || activePhase !== "live"}
           onSend={(p) => void sendPrompt(p)}
+          notice={refusedPrompt ? refusedPromptText(refusedPrompt.reason) : null}
+          restore={refusedPrompt ? { text: refusedPrompt.prompt, seq: refusedPrompt.seq } : null}
         />
         {debug && (
           <div

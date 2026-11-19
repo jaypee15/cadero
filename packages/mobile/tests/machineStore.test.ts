@@ -5,7 +5,7 @@ import { exportSessionKey, generateSessionKey, type WireEvent } from "@cadero/pr
 import { createServer } from "@cadero/relay/server.js";
 import { createRoomStore } from "@cadero/relay/rooms.js";
 import { MobileSocket, type MobileSocketOptions } from "../src/realtime/socket";
-import { createMachineStore, type MachineStore } from "../src/state/machineStore";
+import { createMachineStore, refusedPromptText, type MachineStore } from "../src/state/machineStore";
 import { createMemoryMachineStorage, type MachineStorage } from "../src/state/machineStorage";
 import type { SocketLike } from "../src/state/sessionStore";
 
@@ -487,6 +487,59 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
       { event: "EXECUTE_AGENT_PROMPT", meta: { session_id: SESSION }, payload: { prompt: "hi" } },
     ];
   }
+
+  function refused(reason: "approval-pending" | "approval-just-cleared" | "screen-busy" | "queue-full"): WireEvent {
+    return { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason } };
+  }
+
+  const session = (store: MachineStore) => machine(store, M.room).sessions.find((s) => s.id === SESSION)!;
+
+  it("a refused prompt comes back with its text and reason until the next send", async () => {
+    const env = await scripted();
+    expect(session(env.store).refusedPrompt).toBeNull();
+    await env.store.sendPrompt("fix it");
+    env.daemon(refused("approval-pending"));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "approval-pending", prompt: "fix it" });
+    // A state refresh keeps it.
+    env.daemon(stateEvent([SESSION]));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "approval-pending", prompt: "fix it" });
+    // Sending again clears it.
+    await env.store.sendPrompt("fix it");
+    expect(session(env.store).refusedPrompt).toBeNull();
+    env.daemon(refused("screen-busy"));
+    const again = session(env.store).refusedPrompt;
+    expect(again).toMatchObject({ reason: "screen-busy", prompt: "fix it" });
+  });
+
+  it("each refusal is a new notice, even for the same text and reason", async () => {
+    const env = await scripted();
+    await env.store.sendPrompt("same");
+    env.daemon(refused("queue-full"));
+    const first = session(env.store).refusedPrompt!;
+    await env.store.sendPrompt("same");
+    env.daemon(refused("queue-full"));
+    const second = session(env.store).refusedPrompt!;
+    expect(second.seq).not.toBe(first.seq);
+  });
+
+  it("ignores a refusal of a prompt this phone did not send (another phone's)", async () => {
+    const env = await scripted();
+    env.daemon(refused("approval-pending"));
+    expect(session(env.store).refusedPrompt).toBeNull();
+    // A prompt is reported back at most once.
+    await env.store.sendPrompt("mine");
+    env.daemon(refused("approval-just-cleared"));
+    const notice = session(env.store).refusedPrompt;
+    env.daemon(refused("screen-busy"));
+    expect(session(env.store).refusedPrompt).toBe(notice);
+  });
+
+  it("names every refusal reason in words", () => {
+    expect(refusedPromptText("approval-pending")).toBe("Not sent — answer the approval first");
+    expect(refusedPromptText("approval-just-cleared")).toBe("Not sent — try again in a moment");
+    expect(refusedPromptText("screen-busy")).toBe("Not sent — try again in a moment");
+    expect(refusedPromptText("queue-full")).toBe("Not sent — too many prompts waiting");
+  });
 
   it("another phone's frames do not keep a silent daemon online", async () => {
     const env = await scripted({ daemonSilentAfterMs: 80 });

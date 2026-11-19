@@ -493,6 +493,44 @@ describe("machine approval cards", () => {
     });
   });
 
+  it("a refused prompt shows why under the input and puts the text back", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    fireEvent.change(promptInput(), { target: { value: "1 and carry on" } });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(1));
+    expect(promptInput().value).toBe("");
+
+    deliver(socket, pendingEvent("a_9"));
+    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "approval-pending" } });
+    expect(await screen.findByText("Not sent — answer the approval first")).toBeDefined();
+    expect(promptInput().value).toBe("1 and carry on");
+
+    // Answered: the user sends the kept text again and the notice goes away.
+    deliver(socket, { event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: "a_9", outcome: "desk" } });
+    await waitFor(() => expect(promptInput().disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(2));
+    expect((sentFor(socket, "EXECUTE_AGENT_PROMPT")[1]!.payload as { prompt: string }).prompt).toBe("1 and carry on");
+    await waitFor(() => expect(screen.queryByText("Not sent — answer the approval first")).toBeNull());
+
+    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "screen-busy" } });
+    expect(await screen.findByText("Not sent — try again in a moment")).toBeDefined();
+    expect(promptInput().value).toBe("1 and carry on");
+  });
+
+  it("a refusal never overwrites text the user has typed since", async () => {
+    const { machineSockets } = renderApp();
+    const socket = await openMachineSession(machineSockets);
+    fireEvent.change(promptInput(), { target: { value: "first" } });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(1));
+    fireEvent.change(promptInput(), { target: { value: "second, half typed" } });
+    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "queue-full" } });
+    expect(await screen.findByText("Not sent — too many prompts waiting")).toBeDefined();
+    expect(promptInput().value).toBe("second, half typed");
+  });
+
   it("a repeated identical APPROVAL_PENDING keeps the same card (no reset)", async () => {
     const { machineSockets } = renderApp();
     const socket = await openMachineSession(machineSockets);
