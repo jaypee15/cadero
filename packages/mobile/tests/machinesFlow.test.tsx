@@ -356,6 +356,17 @@ describe("machine approval cards", () => {
   }
 
   const card = () => screen.queryByTestId("approval-card");
+
+  /** The prompt_id the phone put on its n-th prompt to the session. */
+  function promptIdOf(socket: FakeSocket, n: number): string {
+    const sent = sentFor(socket, "EXECUTE_AGENT_PROMPT")[n]!;
+    if (sent.event !== "EXECUTE_AGENT_PROMPT" || !sent.payload.prompt_id) throw new Error("no prompt_id");
+    return sent.payload.prompt_id;
+  }
+
+  function refusal(reason: "approval-pending" | "approval-just-cleared" | "screen-busy" | "queue-full", promptId: string): WireEvent {
+    return { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason, prompt_id: promptId } };
+  }
   const promptInput = () => screen.getByPlaceholderText(/prompt the agent/i) as HTMLInputElement;
 
   function renderApp() {
@@ -502,19 +513,20 @@ describe("machine approval cards", () => {
     expect(promptInput().value).toBe("");
 
     deliver(socket, pendingEvent("a_9"));
-    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "approval-pending" } });
+    deliver(socket, refusal("approval-pending", promptIdOf(socket, 0)));
     expect(await screen.findByText("Not sent — answer the approval first")).toBeDefined();
     expect(promptInput().value).toBe("1 and carry on");
 
-    // Answered: the user sends the kept text again and the notice goes away.
+    // Answered: the notice goes, the text stays, and the user sends it again.
     deliver(socket, { event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: "a_9", outcome: "desk" } });
-    await waitFor(() => expect(promptInput().disabled).toBe(false));
+    await waitFor(() => expect(screen.queryByText("Not sent — answer the approval first")).toBeNull());
+    expect(promptInput().disabled).toBe(false);
+    expect(promptInput().value).toBe("1 and carry on");
     fireEvent.click(screen.getByRole("button", { name: /send/i }));
     await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(2));
     expect((sentFor(socket, "EXECUTE_AGENT_PROMPT")[1]!.payload as { prompt: string }).prompt).toBe("1 and carry on");
-    await waitFor(() => expect(screen.queryByText("Not sent — answer the approval first")).toBeNull());
 
-    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "screen-busy" } });
+    deliver(socket, refusal("screen-busy", promptIdOf(socket, 1)));
     expect(await screen.findByText("Not sent — try again in a moment")).toBeDefined();
     expect(promptInput().value).toBe("1 and carry on");
   });
@@ -526,9 +538,58 @@ describe("machine approval cards", () => {
     fireEvent.click(screen.getByRole("button", { name: /send/i }));
     await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(1));
     fireEvent.change(promptInput(), { target: { value: "second, half typed" } });
-    deliver(socket, { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason: "queue-full" } });
+    deliver(socket, refusal("queue-full", promptIdOf(socket, 0)));
     expect(await screen.findByText("Not sent — too many prompts waiting")).toBeDefined();
     expect(promptInput().value).toBe("second, half typed");
+  });
+
+  it("switching sessions never refills the input from a refusal of another session or an old one", async () => {
+    const OTHER = "s_ef34gh";
+    const { machineSockets } = renderApp();
+    await waitFor(() => expect(machineSockets).toHaveLength(1));
+    const socket = machineSockets[0]!;
+    if (STATE.event !== "MACHINE_STATE") throw new Error("unreachable");
+    const base = STATE.payload.sessions[0]!;
+    deliver(socket, {
+      ...STATE,
+      payload: { ...STATE.payload, sessions: [base, { ...base, id: OTHER, cwd: "/w/backend", title: "backend" }] },
+    });
+    const open = async (title: RegExp, header: string) => {
+      if (!screen.queryByRole("button", { name: title })) fireEvent.click(screen.getByRole("button", { name: "Machines" }));
+      fireEvent.click(await screen.findByRole("button", { name: title }));
+      await screen.findByText(header);
+    };
+    await open(/cadence/, "cadence · MacBook");
+
+    // Refused while shown: the text comes back.
+    fireEvent.change(promptInput(), { target: { value: "for cadence" } });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(1));
+    deliver(socket, refusal("screen-busy", promptIdOf(socket, 0)));
+    await waitFor(() => expect(promptInput().value).toBe("for cadence"));
+    fireEvent.change(promptInput(), { target: { value: "" } });
+
+    await open(/backend/, "backend · MacBook");
+    expect(promptInput().value).toBe("");
+    expect(screen.queryByText("Not sent — try again in a moment")).toBeNull();
+    // Back on cadence: its old notice shows, but the input is not refilled.
+    await open(/cadence/, "cadence · MacBook");
+    expect(screen.getByText("Not sent — try again in a moment")).toBeDefined();
+    expect(promptInput().value).toBe("");
+
+    // Sent from cadence, refused after the user moved to backend: backend's input is untouched,
+    // and cadence shows the notice without refilling.
+    fireEvent.change(promptInput(), { target: { value: "late one" } });
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await waitFor(() => expect(sentFor(socket, "EXECUTE_AGENT_PROMPT")).toHaveLength(2));
+    await open(/backend/, "backend · MacBook");
+    deliver(socket, refusal("queue-full", promptIdOf(socket, 1)));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(promptInput().value).toBe("");
+    expect(screen.queryByText("Not sent — too many prompts waiting")).toBeNull();
+    await open(/cadence/, "cadence · MacBook");
+    expect(screen.getByText("Not sent — too many prompts waiting")).toBeDefined();
+    expect(promptInput().value).toBe("");
   });
 
   it("a repeated identical APPROVAL_PENDING keeps the same card (no reset)", async () => {

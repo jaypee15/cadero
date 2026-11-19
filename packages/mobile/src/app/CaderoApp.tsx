@@ -9,7 +9,7 @@ import {
   defaultSessionStore,
   type SessionStore,
 } from "../state/sessionStore";
-import { defaultMachineStore, refusedPromptText, type MachineStore } from "../state/machineStore";
+import { defaultMachineStore, refusedPromptText, type MachineStore, type MachineView } from "../state/machineStore";
 import { TerminalView, type TerminalApi } from "../components/TerminalView";
 import { InterceptOverlay } from "../components/InterceptOverlay";
 import { interceptKey } from "../state/sessionState";
@@ -29,6 +29,13 @@ import {
   loginUrl,
 } from "./oauth";
 
+/** The newest refusal on any session; refusal seqs only grow. */
+function latestRefusalSeq(machines: readonly MachineView[]): number {
+  let seq = 0;
+  for (const m of machines) for (const s of m.sessions) seq = Math.max(seq, s.refusedPrompt?.seq ?? 0);
+  return seq;
+}
+
 export function CaderoApp({
   store = defaultSessionStore,
   machineStore = defaultMachineStore,
@@ -44,6 +51,15 @@ export function CaderoApp({
   const machineMode = activeMachineSession !== null;
   const machineApproval = activeMachineSession?.approval ?? null;
   const refusedPrompt = activeMachineSession?.refusedPrompt ?? null;
+  // The input is shared by every session, so a refused prompt's text goes back into it only
+  // when the refusal arrives while its session is the one shown: refusals seen (or missed)
+  // before the user opened this session leave the input alone, though their notice shows.
+  const activeKey = machineMode ? `${machineSnap.active!.roomId}/${activeMachineSession!.id}` : null;
+  const restoreFloor = useRef<{ key: string | null; seq: number }>({ key: null, seq: 0 });
+  if (restoreFloor.current.key !== activeKey) {
+    restoreFloor.current = { key: activeKey, seq: latestRefusalSeq(machineSnap.machines) };
+  }
+  const restorable = refusedPrompt && refusedPrompt.seq > restoreFloor.current.seq ? refusedPrompt : null;
   // The approval whose card the user minimized to look at the terminal. Per
   // id, so a new dialog always shows its card; minimizing never answers.
   const [minimizedApproval, setMinimizedApproval] = useState<string | null>(null);
@@ -535,7 +551,7 @@ export function CaderoApp({
           disabled={machineMode ? viewPhase !== "live" || machineApproval !== null : active?.intercept !== null || activePhase !== "live"}
           onSend={(p) => void sendPrompt(p)}
           notice={refusedPrompt ? refusedPromptText(refusedPrompt.reason) : null}
-          restore={refusedPrompt ? { text: refusedPrompt.prompt, seq: refusedPrompt.seq } : null}
+          restore={restorable ? { text: restorable.prompt, seq: restorable.seq } : null}
         />
         {debug && (
           <div

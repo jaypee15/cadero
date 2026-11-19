@@ -183,7 +183,7 @@ describe("createMachineStore (real relay, machine room)", () => {
     await env.store.sendPrompt("fix it");
     await until(() => env.peer.sent("EXECUTE_AGENT_PROMPT").length > 0, "prompt");
     const prompt = env.peer.sent("EXECUTE_AGENT_PROMPT")[0]!;
-    expect(prompt.payload).toEqual({ prompt: "fix it" });
+    expect(prompt.payload).toEqual({ prompt: "fix it", prompt_id: expect.stringMatching(/^p_[0-9a-f]{16}$/) });
     expect(prompt.meta.session_id).toBe(SESSION);
 
     await env.peer.send({
@@ -488,50 +488,103 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
     ];
   }
 
-  function refused(reason: "approval-pending" | "approval-just-cleared" | "screen-busy" | "queue-full"): WireEvent {
-    return { event: "PROMPT_REFUSED", meta: { session_id: SESSION }, payload: { reason } };
+  type Reason = "approval-pending" | "approval-just-cleared" | "screen-busy" | "queue-full";
+  function refused(reason: Reason, promptId?: string): WireEvent {
+    return {
+      event: "PROMPT_REFUSED",
+      meta: { session_id: SESSION },
+      payload: { reason, ...(promptId !== undefined ? { prompt_id: promptId } : {}) },
+    };
   }
 
   const session = (store: MachineStore) => machine(store, M.room).sessions.find((s) => s.id === SESSION)!;
 
+  /** Sends a prompt and returns the prompt_id the store put on it. */
+  async function send(env: Awaited<ReturnType<typeof scripted>>, text: string): Promise<string> {
+    await env.store.sendPrompt(text);
+    const sent = env.sentFor("EXECUTE_AGENT_PROMPT").at(-1)!;
+    if (sent.event !== "EXECUTE_AGENT_PROMPT") throw new Error("unreachable");
+    expect(sent.payload.prompt).toBe(text);
+    return sent.payload.prompt_id!;
+  }
+
   it("a refused prompt comes back with its text and reason until the next send", async () => {
     const env = await scripted();
     expect(session(env.store).refusedPrompt).toBeNull();
-    await env.store.sendPrompt("fix it");
-    env.daemon(refused("approval-pending"));
-    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "approval-pending", prompt: "fix it" });
+    const first = await send(env, "fix it");
+    env.daemon(refused("screen-busy", first));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "screen-busy", prompt: "fix it" });
     // A state refresh keeps it.
     env.daemon(stateEvent([SESSION]));
-    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "approval-pending", prompt: "fix it" });
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "screen-busy", prompt: "fix it" });
     // Sending again clears it.
-    await env.store.sendPrompt("fix it");
+    const second = await send(env, "fix it");
+    expect(second).not.toBe(first);
     expect(session(env.store).refusedPrompt).toBeNull();
-    env.daemon(refused("screen-busy"));
-    const again = session(env.store).refusedPrompt;
-    expect(again).toMatchObject({ reason: "screen-busy", prompt: "fix it" });
+    env.daemon(refused("queue-full", second));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "queue-full", prompt: "fix it" });
+  });
+
+  it("puts back the text of the prompt the daemon refused, not the latest one", async () => {
+    const env = await scripted();
+    const first = await send(env, "first");
+    await send(env, "second");
+    env.daemon(refused("screen-busy", first));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "screen-busy", prompt: "first" });
   });
 
   it("each refusal is a new notice, even for the same text and reason", async () => {
     const env = await scripted();
-    await env.store.sendPrompt("same");
-    env.daemon(refused("queue-full"));
+    env.daemon(refused("queue-full", await send(env, "same")));
     const first = session(env.store).refusedPrompt!;
-    await env.store.sendPrompt("same");
-    env.daemon(refused("queue-full"));
+    env.daemon(refused("queue-full", await send(env, "same")));
     const second = session(env.store).refusedPrompt!;
     expect(second.seq).not.toBe(first.seq);
   });
 
-  it("ignores a refusal of a prompt this phone did not send (another phone's)", async () => {
+  it("ignores refusals of prompts this phone did not send, and refusals without an id", async () => {
     const env = await scripted();
-    env.daemon(refused("approval-pending"));
+    const mine = await send(env, "mine");
+    env.daemon(refused("approval-pending", "p_someone_else")); // another phone's prompt
+    env.daemon(refused("approval-pending")); // an older daemon: no id to match
     expect(session(env.store).refusedPrompt).toBeNull();
     // A prompt is reported back at most once.
-    await env.store.sendPrompt("mine");
-    env.daemon(refused("approval-just-cleared"));
+    env.daemon(refused("approval-just-cleared", mine));
     const notice = session(env.store).refusedPrompt;
-    env.daemon(refused("screen-busy"));
+    expect(notice).toMatchObject({ prompt: "mine" });
+    env.daemon(refused("screen-busy", mine));
     expect(session(env.store).refusedPrompt).toBe(notice);
+  });
+
+  it("remembers only the last 8 prompts per session", async () => {
+    const env = await scripted();
+    const ids: string[] = [];
+    for (let i = 1; i <= 9; i += 1) ids.push(await send(env, `p${i}`));
+    env.daemon(refused("screen-busy", ids[0]));
+    expect(session(env.store).refusedPrompt).toBeNull();
+    env.daemon(refused("screen-busy", ids[1]));
+    expect(session(env.store).refusedPrompt).toMatchObject({ prompt: "p2" });
+  });
+
+  it("the answer-the-approval-first notice goes when that session's approval clears", async () => {
+    const env = await scripted();
+    env.daemon({
+      event: "APPROVAL_PENDING",
+      meta: { session_id: SESSION },
+      payload: { approval_id: "a_1", agent: "claude", command: "ls", prompt: "Bash command", complete: true },
+    });
+    env.daemon(refused("approval-pending", await send(env, "go on")));
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "approval-pending" });
+    env.daemon({ event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: "a_1", outcome: "desk" } });
+    expect(session(env.store).approval).toBeNull();
+    expect(session(env.store).refusedPrompt).toBeNull();
+  });
+
+  it("an approval clearing leaves other refusal notices alone", async () => {
+    const env = await scripted();
+    env.daemon(refused("screen-busy", await send(env, "go on")));
+    env.daemon({ event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: "a_1", outcome: "desk" } });
+    expect(session(env.store).refusedPrompt).toMatchObject({ reason: "screen-busy" });
   });
 
   it("names every refusal reason in words", () => {

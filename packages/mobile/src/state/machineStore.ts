@@ -121,6 +121,15 @@ export interface MachineStore {
   answerApproval(decision: "APPROVE" | "DENY", expectedId: string): Promise<void>;
 }
 
+/** More than the daemon keeps in line (4), so any prompt it can still refuse is known. */
+const PROMPTS_TRACKED = 8;
+
+function newPromptId(): string {
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  return `p_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
 const REJECTED_REASON = "This machine's pairing is no longer valid — run `cadero pair` on it and scan again.";
 /** The session id the daemon's relay socket stamps on its heartbeats (cli phoneAccess.ts). */
 const DAEMON_HEARTBEAT_ID = "machine";
@@ -133,10 +142,11 @@ interface MachineRuntime {
   sessions: Map<string, MachineSessionView>;
   socket: SocketLike | null;
   /**
-   * Per session, the last prompt this phone sent and has not had refused. Every phone in the
-   * room hears every PROMPT_REFUSED; only one with a prompt out claims it.
+   * Per session, this phone's recent prompts by prompt_id (oldest first, at most
+   * PROMPTS_TRACKED). Every phone in the room hears every PROMPT_REFUSED; only the one whose
+   * id it echoes claims it.
    */
-  promptsOut: Map<string, string>;
+  promptsOut: Map<string, Array<{ id: string; text: string }>>;
   offlineTimer?: ReturnType<typeof setTimeout>;
   silenceTimer?: ReturnType<typeof setTimeout>;
 }
@@ -294,6 +304,13 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     if (!wasOnline) resyncActive(rt);
   }
 
+  /** "Answer the approval first" is moot once no approval is pending. True when it cleared one. */
+  function dropApprovalNotice(session: MachineSessionView): boolean {
+    if (session.approval || session.refusedPrompt?.reason !== "approval-pending") return false;
+    session.refusedPrompt = null;
+    return true;
+  }
+
   function fromDaemon(event: WireEvent): boolean {
     switch (event.event) {
       case "MACHINE_STATE":
@@ -370,17 +387,24 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       }
       case "APPROVAL_CLEARED": {
         const session = rt.sessions.get(event.meta.session_id);
+        if (!session) return;
         // A clear for an older dialog must not drop a newer one.
-        if (!session || session.approval?.id !== event.payload.approval_id) return;
-        session.approval = null;
+        const matches = session.approval?.id === event.payload.approval_id;
+        if (matches) session.approval = null;
+        const noticeCleared = dropApprovalNotice(session);
+        if (!matches && !noticeCleared) return;
         break;
       }
       case "PROMPT_REFUSED": {
         const session = rt.sessions.get(event.meta.session_id);
-        const prompt = rt.promptsOut.get(event.meta.session_id);
-        if (!session || session.ended || prompt === undefined) return;
-        rt.promptsOut.delete(session.id);
-        session.refusedPrompt = { reason: event.payload.reason, prompt, seq: (refusalSeq += 1) };
+        // A refusal without an id (an older daemon) cannot be matched to a prompt: never guess.
+        const promptId = event.payload.prompt_id;
+        if (!session || session.ended || promptId === undefined) return;
+        const out = rt.promptsOut.get(session.id) ?? [];
+        const index = out.findIndex((p) => p.id === promptId);
+        if (index < 0) return; // another phone's prompt
+        const [refused] = out.splice(index, 1);
+        session.refusedPrompt = { reason: event.payload.reason, prompt: refused!.text, seq: (refusalSeq += 1) };
         break;
       }
       default:
@@ -574,7 +598,10 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       const rt = runtimes.get(active.roomId);
       const session = rt?.sessions.get(active.sessionId);
       if (!rt || !session || session.ended || rt.phase !== "online" || !rt.socket) return;
-      rt.promptsOut.set(session.id, prompt);
+      const promptId = newPromptId();
+      const out = rt.promptsOut.get(session.id) ?? [];
+      out.push({ id: promptId, text: prompt });
+      rt.promptsOut.set(session.id, out.slice(-PROMPTS_TRACKED));
       // A new attempt: the previous refusal's notice no longer applies.
       if (session.refusedPrompt) {
         session.refusedPrompt = null;
@@ -583,7 +610,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       await rt.socket.send({
         event: "EXECUTE_AGENT_PROMPT",
         meta: { session_id: session.id },
-        payload: { prompt },
+        payload: { prompt, prompt_id: promptId },
       });
     },
     async answerApproval(decision, expectedId) {
@@ -611,6 +638,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
       // away at once, unless a newer approval replaced it meanwhile.
       if (session.approval?.id === approvalId) {
         session.approval = null;
+        dropApprovalNotice(session);
         commit();
       }
     },
