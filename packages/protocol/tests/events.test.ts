@@ -228,4 +228,19 @@ describe("refused prompts", () => {
     expect(WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: { reason: "nope" } }).success).toBe(false);
     expect(WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: {} }).success).toBe(false);
   });
+
+  it("carries an optional bounded prompt_id on prompts and their refusals", () => {
+    const prompt = (prompt_id: unknown) =>
+      WireEventSchema.safeParse({ event: "EXECUTE_AGENT_PROMPT", meta, payload: { prompt: "hi", prompt_id } }).success;
+    const refusal = (prompt_id: unknown) =>
+      WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: { reason: "screen-busy", prompt_id } }).success;
+    for (const check of [prompt, refusal]) {
+      expect(check(undefined)).toBe(true);
+      expect(check("p_1")).toBe(true);
+      expect(check("x".repeat(64))).toBe(true);
+      expect(check("x".repeat(65))).toBe(false);
+      expect(check("")).toBe(false);
+      expect(check(7)).toBe(false);
+    }
+  });
 });

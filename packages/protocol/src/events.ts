@@ -8,6 +8,7 @@ const metaSchema = z.object({
 
 const AgentEnum = z.enum(["claude", "opencode", "codex"]);
 const approvalId = z.string().min(1).max(64);
+const promptId = z.string().min(1).max(64);
 
 export const TerminalDataSchema = z.object({
   event: z.literal("TERMINAL_DATA"),
@@ -43,7 +44,11 @@ export const ResolveInterceptSchema = z.object({
 export const ExecuteAgentPromptSchema = z.object({
   event: z.literal("EXECUTE_AGENT_PROMPT"),
   meta: metaSchema,
-  payload: z.object({ prompt: z.string().min(1).max(20000) }),
+  payload: z.object({
+    prompt: z.string().min(1).max(20000),
+    // Names this prompt so a PROMPT_REFUSED can say which one it was. Optional for older phones.
+    prompt_id: promptId.optional(),
+  }),
 });
 
 export const HeartbeatSchema = z.object({
@@ -121,6 +126,8 @@ export const PromptRefusedSchema = z.object({
   meta: metaSchema,
   payload: z.object({
     reason: z.enum(["approval-pending", "approval-just-cleared", "screen-busy", "queue-full"]),
+    /** The refused EXECUTE_AGENT_PROMPT's prompt_id; absent when it carried none. */
+    prompt_id: promptId.optional(),
   }),
 });
 
