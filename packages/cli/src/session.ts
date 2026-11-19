@@ -262,6 +262,8 @@ export class AgentSession {
     const ms = this.opts.interceptTimeoutMs ?? INTERCEPT_TIMEOUT_MS;
     if (!this.timeoutTimer) {
       this.timeoutTimer = setTimeout(() => {
+        // The handle is spent: a dialog raised after this must arm a fresh deadline.
+        this.timeoutTimer = undefined;
         void (async () => {
           if (!this.pending) return;
           this.clearInterceptTimers();
