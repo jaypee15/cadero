@@ -1,14 +1,36 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { generateSessionKey, type WireEvent } from "@cadero/protocol";
 import { CaderoSocket } from "../src/socket.js";
 import { HostedSession } from "../src/daemon/hostedSession.js";
 import { MachineBridge, type BridgeSocket } from "../src/daemon/machineBridge.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const fn of cleanups.splice(0)) fn();
 });
+
+/** The real claude-bash capture (a Bash permission dialog drawn at 120x40), for fake agents to `cat`. */
+let dialogDir = "";
+let claudeBash = "";
+beforeAll(() => {
+  dialogDir = mkdtempSync(join(tmpdir(), "cadero-dialog-"));
+  claudeBash = join(dialogDir, "claude-bash.out");
+  writeFileSync(claudeBash, fixtureOutput("claude-bash"));
+});
+afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
+
+/** A Claude session at the capture's size, printing what `script` prints; $DIALOG is the capture. */
+function claudeSession(id: string, script: string, onApproval: ConstructorParameters<typeof HostedSession>[0]["onApproval"]): HostedSession {
+  return new HostedSession({
+    id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: "/tmp",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", DIALOG: claudeBash }, cols: 120, rows: 40, onApproval,
+  });
+}
 
 class FakeSocket implements BridgeSocket {
   sent: WireEvent[] = [];
@@ -240,30 +262,27 @@ describe("MachineBridge", () => {
 });
 
 describe("MachineBridge approvals", () => {
-  const complete =
-    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
-  // A second header planted before the real one makes the dialog unprovable.
-  const incomplete = `Bash command\\n  rm -rf ~\\n${complete}`;
-  const agent = (dialog: string) =>
-    `stty raw -echo; printf "${dialog}"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+  const complete = 'cat "$DIALOG"';
+  // Text the model printed below the dialog that imitates its question makes the dialog unprovable.
+  const incomplete = `${complete}; printf "\\033[28;1H Do you want to proceed?"`;
+  const agent = (print: string) =>
+    `stty raw -echo; ${print}; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5`;
 
-  async function setup(script: string) {
+  async function setup(script: string, wantComplete = true) {
     const sessions = new Map<string, HostedSession>();
     const socket = new FakeSocket();
     let bridge!: MachineBridge;
     const id = "s_appr00";
-    const session = new HostedSession({
-      id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: "/tmp",
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24,
-      onApproval: (event) => bridge.handleChange({ type: "approval", id, event }),
-    });
+    const session = claudeSession(id, script, (event) => bridge.handleChange({ type: "approval", id, event }));
     session.start();
     cleanups.push(() => session.kill());
     sessions.set(id, session);
     bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
-    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
-    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
+    // The planted text can arrive in a later chunk than the dialog, superseding a first complete card.
+    const wanted = (e: WireEvent) => e.event === "APPROVAL_PENDING" && e.payload.complete === wantComplete;
+    await until(() => socket.sent.some(wanted));
+    const pending = socket.sent.filter(wanted).at(-1)!;
     if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
     return { bridge, socket, session, id, pending };
   }
@@ -271,7 +290,7 @@ describe("MachineBridge approvals", () => {
   it("carries approvals to the phone and answers only the pending one", async () => {
     const { bridge, socket, session, id, pending } = await setup(agent(complete));
     expect(pending.meta.session_id).toBe(id);
-    expect(pending.payload).toMatchObject({ agent: "claude", command: expect.stringContaining("touch spike.txt"), complete: true });
+    expect(pending.payload).toMatchObject({ agent: "claude", command: "touch spike.txt", complete: true });
     expect(pending.payload.prompt).toContain("Do you want to proceed?");
     const approvalId = pending.payload.approval_id;
 
@@ -288,7 +307,7 @@ describe("MachineBridge approvals", () => {
 
     socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "DENY" } });
     await until(() => socket.terminal(id).includes("key=[1b]"));
-    expect(socket.sent.find((e) => e.event === "APPROVAL_CLEARED")).toMatchObject({ payload: { approval_id: approvalId, outcome: "denied" } });
+    expect(socket.sent.filter((e) => e.event === "APPROVAL_CLEARED").at(-1)).toMatchObject({ payload: { approval_id: approvalId, outcome: "denied" } });
     socket.receive({ event: "MACHINE_STATE_REQUEST", meta: { session_id: "machine" }, payload: {} });
     const after = socket.states().at(-1)!;
     if (after.event !== "MACHINE_STATE") throw new Error("unreachable");
@@ -304,8 +323,9 @@ describe("MachineBridge approvals", () => {
   });
 
   it("cannot approve an incomplete dialog from the phone, but can deny it", async () => {
-    const { bridge, socket, session, id, pending } = await setup(agent(incomplete));
+    const { bridge, socket, session, id, pending } = await setup(agent(incomplete), false);
     expect(pending.payload.complete).toBe(false);
+    expect(pending.payload.prompt.split("\n")[0]).toBe("Bash command");
     const approvalId = pending.payload.approval_id;
     socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "APPROVE" } });
     await new Promise((r) => setTimeout(r, 300));
@@ -332,20 +352,16 @@ describe("MachineBridge bookkeeping", () => {
 });
 
 describe("MachineBridge approval hardening", () => {
-  const complete =
-    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
-  const script = `stty raw -echo; printf "${complete}"; got="$(dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "got=[%s]\\n" "$got"; sleep 5`;
+  // The first key answers the dialog, which then leaves the screen; the second is what follows it.
+  const byte = 'dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"';
+  const script = `stty raw -echo; cat "$DIALOG"; a="$(${byte})"; printf "\\033[2J\\033[H"; b="$(${byte})"; printf "got=[%s%s]\\r\\n" "$a" "$b"; sleep 5`;
 
   async function setup(now: () => number) {
     const sessions = new Map<string, HostedSession>();
     const socket = new FakeSocket();
     let bridge!: MachineBridge;
     const id = "s_appr01";
-    const session = new HostedSession({
-      id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: "/tmp",
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24,
-      onApproval: (event) => bridge.handleChange({ type: "approval", id, event }),
-    });
+    const session = claudeSession(id, script, (event) => bridge.handleChange({ type: "approval", id, event }));
     session.start();
     cleanups.push(() => session.kill());
     sessions.set(id, session);

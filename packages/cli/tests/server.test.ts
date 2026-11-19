@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { encodeMessage, LineDecoder, type ClientMessage, type DaemonMessage } from "../src/daemon/ipc.js";
 import { daemonPaths, type DaemonPaths } from "../src/daemon/paths.js";
 import { DaemonAlreadyRunningError, DaemonServer } from "../src/daemon/server.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -276,10 +277,22 @@ describe("DaemonServer lifecycle hooks", () => {
 });
 
 describe("DaemonServer approvals", () => {
-  const dialog = 'printf "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n"';
-  const fakeClaude = `stty raw -echo; ${dialog}; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5`;
+  /**
+   * A fake Claude that prints the real claude-bash capture (a Bash permission dialog at 120x40),
+   * reads one key, then clears the screen as the real agent removes its dialog once answered.
+   */
+  function fakeClaude(): ClientMessage {
+    const dir = mkdtempSync(join(tmpdir(), "cd-dialog-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dialog = join(dir, "claude-bash.out");
+    writeFileSync(dialog, fixtureOutput("claude-bash"));
+    const script = `stty raw -echo; cat "$DIALOG"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5`;
+    const create = bashCreate(script);
+    if (create.t !== "create") throw new Error("unreachable");
+    return { ...create, env: { ...create.env, DIALOG: dialog }, cols: 120, rows: 40 };
+  }
 
-  it("reports approval changes and treats desk input as answering at the desk", async () => {
+  it("reports approval changes; the dialog leaving the screen after desk input clears it as answered at the desk", async () => {
     const paths = tempPaths();
     const approvals: Array<{ id: string; event: { type: string; outcome?: string } }> = [];
     await startServer(paths, {
@@ -288,11 +301,12 @@ describe("DaemonServer approvals", () => {
       },
     });
     const client = await TestClient.open(paths);
-    client.send(bashCreate(fakeClaude));
+    client.send(fakeClaude());
     await client.until(() => approvals.length > 0);
     expect(approvals[0]).toMatchObject({ id: "s_1", event: { type: "pending" } });
     client.send({ t: "input", data: "\u001b" });
     await client.until((c) => c.output().includes("key=[1b]"));
+    await client.until(() => approvals.length > 1);
     expect(approvals).toHaveLength(2);
     expect(approvals[1]).toMatchObject({ id: "s_1", event: { type: "cleared", outcome: "desk" } });
   });
@@ -309,7 +323,7 @@ describe("DaemonServer approvals", () => {
       },
     });
     const client = await TestClient.open(paths);
-    client.send({ ...(bashCreate(fakeClaude) as object), cwd });
+    client.send({ ...(fakeClaude() as object), cwd });
     await client.until(() => approvals.length > 0);
     expect(approvals[0]).toMatchObject({ type: "pending" });
     expect(server.getSession("s_1")?.pendingApproval).toBeDefined();

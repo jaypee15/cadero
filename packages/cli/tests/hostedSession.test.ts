@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DaemonMessage } from "../src/daemon/ipc.js";
 import { HostedSession, type ApprovalEvent, type HostedClient } from "../src/daemon/hostedSession.js";
+import type { ScreenModel } from "../src/daemon/screen.js";
 import type { PtySession } from "../src/pty.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 class FakePty implements PtySession {
   pid = 4242;
@@ -282,18 +287,41 @@ describe("HostedSession observers", () => {
   });
 });
 
+let dialogDir = "";
+let claudeBash = "";
+beforeAll(() => {
+  dialogDir = mkdtempSync(join(tmpdir(), "cadero-dialog-"));
+  claudeBash = join(dialogDir, "claude-bash.out");
+  writeFileSync(claudeBash, fixtureOutput("claude-bash"));
+});
+afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
+
+/**
+ * A fake Claude that prints the real claude-bash capture (a Bash permission dialog at 120x40),
+ * reads one key, then clears the screen as the real agent removes its dialog once answered.
+ */
 const FAKE_CLAUDE =
-  'stty raw -echo; printf "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "key=[%s]\\n" "$k"; sleep 5';
+  'stty raw -echo; cat "$DIALOG"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5';
 
 function approvalSession(id: string, script: string, onApproval: (e: ApprovalEvent) => void): HostedSession {
   return new HostedSession({
     id, agent: "claude", command: "/bin/bash", args: ["-c", script], cwd: process.cwd(),
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, cols: 80, rows: 24, onApproval,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", DIALOG: claudeBash }, cols: 120, rows: 40, onApproval,
   });
 }
 
+/** The session's internals a test may look at or break. */
+interface Internals {
+  screen: ScreenModel;
+  watcher: { frame(): void };
+}
+
+function internals(session: HostedSession): Internals {
+  return session as unknown as Internals;
+}
+
 describe("HostedSession approvals", () => {
-  it("raises a pending approval and answers it with the approve key", async () => {
+  it("raises a pending approval from the rendered screen and answers it with the approve key", async () => {
     const events: ApprovalEvent[] = [];
     const session = approvalSession("s_appr01", FAKE_CLAUDE, (e) => events.push(e));
     session.start();
@@ -301,15 +329,17 @@ describe("HostedSession approvals", () => {
     session.observe(observer);
     await observer.until(() => session.pendingApproval !== undefined);
     const id = session.pendingApproval!.id;
-    expect(session.pendingApproval).toMatchObject({ agent: "claude", command: expect.stringContaining("touch spike.txt"), complete: true });
+    expect(session.pendingApproval).toMatchObject({ agent: "claude", command: "touch spike.txt", complete: true });
+    expect(session.pendingApproval!.prompt.split("\n")[0]).toBe("Bash command");
     expect(session.answerApproval("not-it", "APPROVE")).toBe(false);
     expect(session.answerApproval(id, "APPROVE")).toBe(true);
     await observer.until((c) => c.output().includes("key=[31]"));
+    await new Promise((r) => setTimeout(r, 100)); // the agent's repaint is analysed too
     expect(events).toEqual([{ type: "pending", approval: expect.objectContaining({ id }) }, { type: "cleared", id, outcome: "approved" }]);
     session.kill();
   });
 
-  it("desk input clears the pending approval as answered at the desk", async () => {
+  it("desk keystrokes are no signal; the dialog leaving the screen clears the card as answered at the desk", async () => {
     const events: ApprovalEvent[] = [];
     const session = approvalSession("s_appr02", FAKE_CLAUDE, (e) => events.push(e));
     session.start();
@@ -317,95 +347,98 @@ describe("HostedSession approvals", () => {
     session.observe(observer);
     await observer.until(() => session.pendingApproval !== undefined);
     session.deskWrite("\u001b");
+    expect(session.pendingApproval).toBeDefined(); // still drawn until the agent repaints
     await observer.until((c) => c.output().includes("key=[1b]"));
+    await observer.until(() => session.pendingApproval === undefined);
+    expect(events.map((e) => e.type)).toEqual(["pending", "cleared"]);
     expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
-    expect(session.pendingApproval).toBeUndefined();
     session.kill();
   });
 
   it("clears a pending approval as ended when the agent exits", async () => {
     const events: ApprovalEvent[] = [];
-    const session = approvalSession("s_appr03", 'printf "Do you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. No\\n"; sleep 0.3; exit 0', (e) => events.push(e));
+    const session = approvalSession("s_appr03", 'cat "$DIALOG"; sleep 0.3; exit 0', (e) => events.push(e));
     session.start();
     const observer = new RecordingClient();
     session.observe(observer);
     await observer.until((c) => c.messages.some((m) => m.t === "exit"));
+    await new Promise((r) => setTimeout(r, 50));
     expect(events.map((e) => e.type)).toEqual(["pending", "cleared"]);
     expect(events.at(-1)).toMatchObject({ outcome: "ended" });
   });
 });
 
-describe("HostedSession desk input vs terminal reports", () => {
-  for (const [name, report] of [
-    ["focus-in", "\u001b[I"],
-    ["focus-out", "\u001b[O"],
-    // Mouse motion (button bit 32) and wheel (bit 64) arrive on their own
-    // whenever the pointer moves or scrolls over the terminal.
-    ["SGR mouse motion", "\u001b[<35;10;5M"],
-    ["SGR mouse drag", "\u001b[<32;10;5M"],
-    ["SGR mouse wheel", "\u001b[<64;10;5M"],
-    ["SGR mouse wheel down", "\u001b[<65;10;5M"],
-    ["X10 mouse motion", "\u001b[MC!!"],
-    ["X10 mouse wheel", "\u001b[M`!!"],
-    ["cursor position report", "\u001b[24;80R"],
-    ["DA1 reply", "\u001b[?62;4c"],
-    ["DECRPM", "\u001b[?2004;2$y"],
-    ["kitty reply", "\u001b[?0u"],
-    ["XTVERSION", "\u001bP>|xterm(1)\u001b\\"],
-    ["OSC reply", "\u001b]11;rgb:0000/0000/0000\u0007"],
-  ] as const) {
-    it(`${name} from the desk terminal leaves the card pending but still reaches the agent`, async () => {
-      const events: ApprovalEvent[] = [];
-      const session = approvalSession("s_appr04", FAKE_CLAUDE, (e) => events.push(e));
-      session.start();
-      const observer = new RecordingClient();
-      session.observe(observer);
-      await observer.until(() => session.pendingApproval !== undefined);
-      session.deskWrite(report);
-      expect(session.pendingApproval).toBeDefined();
-      expect(events.map((e) => e.type)).toEqual(["pending"]);
-      session.deskWrite("1");
-      expect(session.pendingApproval).toBeUndefined();
-      expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
-      // Let the agent consume its input before teardown, or the kill races the PTY write queue.
-      await observer.until((c) => c.output().includes("key=["));
-      await new Promise((r) => setTimeout(r, 100));
-      session.kill();
-    });
-  }
+describe("HostedSession screen", () => {
+  it("analyses one frame per parsed write and none inside a synchronized update", async () => {
+    const { session, pty } = fakeSession();
+    let frames = 0;
+    internals(session).watcher.frame = () => void frames++;
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+    pty.dataCb("a");
+    await tick();
+    pty.dataCb("\u001b[?2026hb");
+    await tick();
+    pty.dataCb("c\u001b[?2026l");
+    await tick();
+    pty.dataCb("d");
+    await tick();
+    expect(frames).toBe(3);
+  });
 
-  // A click is a person: in opencode, clicking "Allow once" answers the dialog.
-  for (const [name, click] of [
-    ["SGR mouse press", "\u001b[<0;10;5M"],
-    ["SGR mouse release", "\u001b[<0;10;5m"],
-    ["SGR right-button press", "\u001b[<2;10;5M"],
-    ["X10 mouse press", "\u001b[M !!"],
-    ["X10 mouse release", "\u001b[M#!!"],
-  ] as const) {
-    it(`${name} from the desk terminal counts as desk input and clears the card`, async () => {
-      const events: ApprovalEvent[] = [];
-      const session = approvalSession("s_appr06", FAKE_CLAUDE, (e) => events.push(e));
-      session.start();
-      const observer = new RecordingClient();
-      session.observe(observer);
-      await observer.until(() => session.pendingApproval !== undefined);
-      session.deskWrite(click);
-      expect(session.pendingApproval).toBeUndefined();
-      expect(events.at(-1)).toMatchObject({ type: "cleared", outcome: "desk" });
-      await new Promise((r) => setTimeout(r, 100));
-      session.kill();
-    });
-  }
+  it("follows the PTY size and ignores sizes below one cell", () => {
+    const { session } = fakeSession();
+    session.resize(100, 30);
+    expect(internals(session).screen.snapshot()).toMatchObject({ cols: 100, rows: 30 });
+    expect(() => session.resize(0, 0)).not.toThrow();
+    expect(internals(session).screen.snapshot()).toMatchObject({ cols: 100, rows: 30 });
+    session.attach(new RecordingClient(), 90, 20);
+    expect(internals(session).screen.snapshot()).toMatchObject({ cols: 90, rows: 20 });
+  });
+
+  it("analyses nothing after the agent exits, even output parsed late", async () => {
+    const { session, pty } = fakeSession();
+    let frames = 0;
+    internals(session).watcher.frame = () => void frames++;
+    pty.dataCb("x".repeat(5000));
+    pty.exitCb(0);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(frames).toBe(0);
+  });
 
   it("a throwing detector never drops output", async () => {
-    const session = approvalSession("s_appr05", 'printf "hello\\n"; sleep 5', () => undefined);
+    const session = approvalSession("s_appr05", 'printf "hello\\n"; sleep 0.2; printf "world\\n"; sleep 5', () => undefined);
     session.start();
-    (session as unknown as { watcher: { observe(): void } }).watcher.observe = () => {
+    internals(session).watcher.frame = () => {
       throw new Error("detector bug");
     };
     const observer = new RecordingClient();
     session.observe(observer);
-    await observer.until((c) => c.output().includes("hello"));
+    await observer.until((c) => c.output().includes("world"));
+    session.kill();
+  });
+
+  it("a throwing screen never drops output", async () => {
+    const session = approvalSession("s_appr06", 'printf "hello\\n"; sleep 0.2; printf "world\\n"; sleep 5', () => undefined);
+    session.start();
+    internals(session).screen.write = () => {
+      throw new Error("screen bug");
+    };
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until((c) => c.output().includes("world"));
+    session.kill();
+  });
+
+  it("a throwing analysis at answer time refuses the answer instead of throwing", async () => {
+    const session = approvalSession("s_appr07", FAKE_CLAUDE, () => undefined);
+    session.start();
+    const observer = new RecordingClient();
+    session.observe(observer);
+    await observer.until(() => session.pendingApproval !== undefined);
+    internals(session).screen.snapshot = () => {
+      throw new Error("screen bug");
+    };
+    expect(session.answerApproval(session.pendingApproval!.id, "APPROVE")).toBe(false);
     session.kill();
   });
 });

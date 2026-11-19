@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +10,7 @@ import { MachineBridge } from "../src/daemon/machineBridge.js";
 import { daemonPaths } from "../src/daemon/paths.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { CaderoSocket } from "../src/socket.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 const redisUrl = "redis://127.0.0.1:6379";
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -220,12 +221,11 @@ describe("machine pairing end to end", () => {
 });
 
 describe("phone approvals end to end", () => {
-  // The complete Claude dialog, so the approval is answerable from the phone. Keys are read as
-  // hex bytes: bash's read would turn a CR into LF.
-  const DIALOG =
-    "Bash command\\n\\n  touch spike.txt\\n  Create empty spike.txt file\\n\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. Yes, and always allow\\n  3. No\\n\\nEsc to cancel\\n";
-  // Reports every byte it receives, so a key that leaked to the agent cannot hide unread in the pty.
-  const FAKE_AGENT = `stty raw -echo; printf "${DIALOG}"; while :; do k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; [ -n "$k" ] || break; printf "key=[%s]\\n" "$k"; done`;
+  // Prints the real claude-bash capture (a complete Bash dialog drawn at 120x40), so the approval
+  // is answerable from the phone. Keys are read as hex bytes: bash's read would turn a CR into LF.
+  // Reports every byte it receives, so a key that leaked to the agent cannot hide unread in the pty,
+  // and clears the screen on each, as the real agent removes its dialog once answered.
+  const FAKE_AGENT = `stty raw -echo; cat "$DIALOG"; while :; do k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; [ -n "$k" ] || break; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; done`;
   const keyCount = (events: WireEvent[], id: string) => terminal(events, id).split("key=[").length - 1;
 
   async function dialogSession() {
@@ -233,7 +233,11 @@ describe("phone approvals end to end", () => {
     const daemon = await s.startDaemon();
     const desk = await DaemonConnection.connect(daemon.paths.socket);
     cleanups.push(() => desk.close());
-    desk.send({ t: "create", agent: "claude", command: "/bin/bash", args: ["-c", FAKE_AGENT], cwd: "/tmp", env: BASH_ENV, cols: 80, rows: 24 });
+    const dir = mkdtempSync(join(tmpdir(), "me-dialog-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dialog = join(dir, "claude-bash.out");
+    writeFileSync(dialog, fixtureOutput("claude-bash"));
+    desk.send({ t: "create", agent: "claude", command: "/bin/bash", args: ["-c", FAKE_AGENT], cwd: "/tmp", env: { ...BASH_ENV, DIALOG: dialog }, cols: 120, rows: 40 });
     await until(() => daemon.server.listSessions().length === 1, "daemon hosts the session");
     const id = daemon.server.listSessions()[0]!.id;
     await until(() => daemon.server.getSession(id)?.pendingApproval !== undefined, "dialog pending on the daemon");
@@ -248,7 +252,7 @@ describe("phone approvals end to end", () => {
     if (pending?.event !== "APPROVAL_PENDING") throw new Error("unreachable");
     expect(pending.meta.session_id).toBe(id);
     expect(pending.payload).toMatchObject({ agent: "claude", complete: true });
-    expect(pending.payload.command).toContain("touch spike.txt");
+    expect(pending.payload.command).toBe("touch spike.txt");
     expect(pending.payload.prompt).toContain("touch spike.txt");
     // Asked after the card arrived, the answer is causally after the approval existed:
     // its state must list it and the card must be re-sent with it.

@@ -42,3 +42,10 @@ export async function replay(
   }
   return screen;
 }
+
+/** Everything the agent printed in a capture, for a fake agent to print into a real PTY. */
+export function fixtureOutput(name: string): string {
+  return loadFixture(name)
+    .map((ev) => ("data" in ev ? ev.data : ""))
+    .join("");
+}

@@ -1,7 +1,8 @@
 import type { AgentName } from "../intercept.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
+import { ScreenModel } from "./screen.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
-import { safeTruncate, stripTerminalReports, TerminalModeTracker } from "../terminalSequences.js";
+import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
 
 export interface HostedClient {
@@ -51,6 +52,8 @@ export class HostedSession {
   private cols: number;
   private rows: number;
   private exited = false;
+  /** What the desk terminal shows, sized like the PTY: approvals are read from it. */
+  private screen: ScreenModel | undefined;
   private watcher: ApprovalWatcher | undefined;
 
   constructor(opts: HostedSessionOptions) {
@@ -79,8 +82,11 @@ export class HostedSession {
       env: this.opts.env,
       extraEnv: { CADERO_SESSION: this.id },
     });
+    const screen = new ScreenModel(this.cols, this.rows);
+    this.screen = screen;
     this.watcher = new ApprovalWatcher({
       agent: this.agent,
+      screen: () => screen.snapshot(),
       write: (data) => this.pty?.write(data),
       onPending: (approval) => this.emitApproval({ type: "pending", approval }),
       onCleared: (id, outcome) => this.emitApproval({ type: "cleared", id, outcome }),
@@ -92,11 +98,7 @@ export class HostedSession {
       for (const client of [...this.clients]) this.deliver(client, { t: "output", data: chunk });
       for (const observer of [...this.observers]) this.deliver(observer, { t: "output", data: chunk }, this.observers);
       // After delivery: a detection bug must never drop output or throw out of node-pty.
-      try {
-        this.watcher?.observe(chunk);
-      } catch {
-        // no card is raised; the dialog is still on the desk screen
-      }
+      this.feedScreen(screen, chunk);
     });
     this.pty.onExit((code) => {
       if (this.exited) return;
@@ -108,8 +110,36 @@ export class HostedSession {
       this.observers.clear();
       this.pty = undefined;
       this.watcher?.end();
+      // Settles writes still being parsed; their frame handlers see `exited` and do nothing.
+      screen.dispose();
       this.opts.onExit?.(code);
     });
+  }
+
+  /**
+   * Renders a chunk, then analyses the screen once it is parsed. xterm parses writes in order and
+   * resolves them in order, so frames run in output order. A frame that ends inside a
+   * synchronized update is skipped: the agent is mid-repaint and the screen is not what the user
+   * will see. Nothing here may throw or reject: output has already been delivered.
+   */
+  private feedScreen(screen: ScreenModel, chunk: string): void {
+    let parsed: Promise<void>;
+    try {
+      parsed = screen.write(chunk);
+    } catch {
+      return; // no card; the dialog is still on the desk screen
+    }
+    parsed.then(
+      () => {
+        if (this.exited) return;
+        try {
+          if (!screen.inSyncUpdate()) this.watcher?.frame();
+        } catch {
+          // no card is raised; the dialog is still on the desk screen
+        }
+      },
+      () => undefined,
+    );
   }
 
   attach(client: HostedClient, cols: number, rows: number): void {
@@ -145,12 +175,21 @@ export class HostedSession {
     this.nudgeTimer = undefined;
   }
 
-  /** The pty can be closing (EBADF) while an exit is pending; an uncaught throw here would kill the daemon. */
+  /**
+   * The pty can be closing (EBADF) while an exit is pending; an uncaught throw here would kill the
+   * daemon. The screen follows every size the agent is given, the redraw nudge included, so it
+   * renders the agent's output exactly as a terminal of that size would.
+   */
   private safeResize(cols: number, rows: number): void {
     try {
       this.pty?.resize(cols, rows);
     } catch {
       // agent is exiting
+    }
+    try {
+      if (!this.exited) this.screen?.resize(cols, rows);
+    } catch {
+      // the next frame is analysed at the old size
     }
   }
 
@@ -200,14 +239,20 @@ export class HostedSession {
     return this.watcher?.current;
   }
 
+  /** An analysis failure refuses the answer: nothing is written to the agent. */
   answerApproval(id: string, decision: "APPROVE" | "DENY"): boolean {
-    return this.watcher?.answer(id, decision) ?? false;
+    try {
+      return this.watcher?.answer(id, decision) ?? false;
+    } catch {
+      return false;
+    }
   }
 
-  /** Desk keystrokes: while a dialog is open they answer it at the desk. */
+  /**
+   * Desk keystrokes go straight to the agent. They are no signal for approvals: a card clears
+   * when its dialog leaves the screen, whoever answered it.
+   */
   deskWrite(data: string): void {
-    // Terminal reports (focus, mouse, query replies) are not a person answering.
-    if (stripTerminalReports(data).length > 0) this.watcher?.deskInput();
     this.write(data);
   }
 
