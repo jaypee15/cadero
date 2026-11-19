@@ -12,6 +12,7 @@ import {
 import { defaultMachineStore, type MachineStore } from "../state/machineStore";
 import { TerminalView, type TerminalApi } from "../components/TerminalView";
 import { InterceptOverlay } from "../components/InterceptOverlay";
+import { interceptKey } from "../state/sessionState";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { PromptInput } from "../components/PromptInput";
 import { GapBanner } from "../components/GapBanner";
@@ -191,11 +192,11 @@ export function CaderoApp({
   }, [manualPayload, startSession]);
 
   const decide = useCallback(
-    async (decision: "APPROVE" | "DENY") => {
+    async (decision: "APPROVE" | "DENY", interceptId: string) => {
       if (!active?.intercept) return;
       setResolving(true);
       try {
-        await store.resolve(decision);
+        await store.resolve(decision, interceptId);
       } finally {
         setResolving(false);
       }
@@ -512,9 +513,10 @@ export function CaderoApp({
           )}
           {!machineMode && active?.intercept && (
             <InterceptOverlay
+              key={interceptKey(active.intercept)}
               intercept={active.intercept}
               busy={resolving}
-              onDecision={(d) => void decide(d)}
+              onDecision={(d, id) => void decide(d, id)}
             />
           )}
           {machineMode && machineApproval && minimizedApproval !== machineApproval.id && (

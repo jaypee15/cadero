@@ -331,7 +331,7 @@ describe("createSessionStore (fake sockets)", () => {
       agent: "claude",
       command: "rm -rf ./dist",
     });
-    await store.resolve("APPROVE");
+    await store.resolve("APPROVE", "sess_1:42");
     expect(snapshot(store).sessions[0].intercept).toBeNull();
     // An older CLI named no dialog, so the answer names none either.
     const answer = created[0].sent.find((s) => s.event === "RESOLVE_INTERCEPT")!;
@@ -346,9 +346,54 @@ describe("createSessionStore (fake sockets)", () => {
       meta: { session_id: "sess_1", timestamp: 42 },
       payload: { agent: "claude", reason: "EXECUTE_COMMAND", command: "touch x", approval_id: "a_7", complete: true },
     });
-    await store.resolve("DENY");
+    await store.resolve("DENY", "a_7");
     const answer = created[0].sent.find((s) => s.event === "RESOLVE_INTERCEPT")!;
     expect(answer.payload).toEqual({ decision: "DENY", input_payload: null, approval_id: "a_7" });
+  });
+
+  const raise = (
+    created: Array<{ opts: { onEvent(e: unknown): void } }>,
+    extra: Record<string, unknown>,
+    timestamp = 42,
+  ) =>
+    created[0].opts.onEvent({
+      event: "INTERCEPT_REQUIRED",
+      meta: { session_id: "sess_1", timestamp },
+      payload: { agent: "claude", reason: "EXECUTE_COMMAND", command: "touch x", ...extra },
+    });
+
+  it("sends nothing when the tapped card was replaced before the answer went out", async () => {
+    const { store, created } = makeStore();
+    await store.addSession({ relay: "http://r", room: "room_aaaa", key: KEY_43 }, "tok");
+    raise(created, { approval_id: "a_A", complete: true });
+    raise(created, { approval_id: "a_B", complete: true });
+    await store.resolve("APPROVE", "a_A");
+    expect(created[0].sent.some((s) => s.event === "RESOLVE_INTERCEPT")).toBe(false);
+    expect(snapshot(store).sessions[0].intercept).toMatchObject({ approvalId: "a_B" });
+  });
+
+  it("refuses APPROVE on an intercept the CLI could not read in full; DENY still goes out", async () => {
+    const { store, created } = makeStore();
+    await store.addSession({ relay: "http://r", room: "room_aaaa", key: KEY_43 }, "tok");
+    raise(created, { approval_id: "a_1", complete: false });
+    await store.resolve("APPROVE", "a_1");
+    expect(created[0].sent.some((s) => s.event === "RESOLVE_INTERCEPT")).toBe(false);
+    await store.resolve("DENY", "a_1");
+    const answer = created[0].sent.find((s) => s.event === "RESOLVE_INTERCEPT")!;
+    expect(answer.payload).toEqual({ decision: "DENY", input_payload: null, approval_id: "a_1" });
+  });
+
+  it("a re-emit with a new approval id, or with none, replaces the stored id", async () => {
+    const { store, created } = makeStore();
+    await store.addSession({ relay: "http://r", room: "room_aaaa", key: KEY_43 }, "tok");
+    raise(created, { approval_id: "a_1" });
+    raise(created, { approval_id: "a_2" }, 43);
+    expect(snapshot(store).sessions[0].intercept?.approvalId).toBe("a_2");
+    raise(created, {}, 44);
+    expect(snapshot(store).sessions[0].intercept?.approvalId).toBeUndefined();
+    // An answer for a_2 no longer matches the card on screen.
+    await store.resolve("APPROVE", "a_2");
+    expect(created[0].sent.some((s) => s.event === "RESOLVE_INTERCEPT")).toBe(false);
   });
 
   it("sendResize reaches the active session's socket with the stored dimensions", async () => {

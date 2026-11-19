@@ -3,6 +3,7 @@ import { importSessionKey, type WireEvent } from "@cadero/protocol";
 import { MobileSocket, type MobileSocketOptions } from "../realtime/socket";
 import { readStoredToken } from "../app/oauth";
 import {
+  interceptKey,
   initialSessionState,
   reduceSession,
   type InterceptState,
@@ -93,7 +94,8 @@ export interface SessionStore {
   setSink(terminalSink: TerminalSink | null): void;
   sendResize(): Promise<void>;
   sendPrompt(prompt: string): Promise<void>;
-  resolve(decision: "APPROVE" | "DENY"): Promise<void>;
+  /** Answers the intercept on the card the user tapped (`interceptKey`); nothing if it was replaced. */
+  resolve(decision: "APPROVE" | "DENY", expectedId: string): Promise<void>;
 }
 
 export function createSessionStore(options: SessionStoreOptions = {}): SessionStore {
@@ -397,10 +399,16 @@ export function createSessionStore(options: SessionStoreOptions = {}): SessionSt
       }
     },
 
-    async resolve(decision) {
+    async resolve(decision, expectedId) {
       const rt = runtimeFor(activeId ?? "");
       if (!rt?.socket || !rt.state.intercept) return;
-      const { id, approvalId } = rt.state.intercept;
+      const intercept = rt.state.intercept;
+      // The card may have been replaced between the tap and now: answer only the dialog the user
+      // was looking at, never the newer one under the same button.
+      if (interceptKey(intercept) !== expectedId) return;
+      // Never approve a dialog the CLI could not read in full (Deny is safe).
+      if (decision === "APPROVE" && intercept.complete === false) return;
+      const { id, approvalId } = intercept;
       try {
         await rt.socket.send({
           event: "RESOLVE_INTERCEPT",

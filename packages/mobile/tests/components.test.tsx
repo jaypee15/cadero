@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { InterceptOverlay } from "../src/components/InterceptOverlay.js";
-import { ApprovalCard } from "../src/components/ApprovalCard.js";
+import { ApprovalCard, APPROVE_ARM_MS } from "../src/components/ApprovalCard.js";
 import type { MachineApproval } from "../src/state/machineStore.js";
 import { PromptInput } from "../src/components/PromptInput.js";
 import { GapBanner } from "../src/components/GapBanner.js";
@@ -9,6 +9,8 @@ import { GapBanner } from "../src/components/GapBanner.js";
 afterEach(cleanup);
 
 describe("InterceptOverlay", () => {
+  afterEach(() => vi.useRealTimers());
+
   it("shows the command and disables buttons while busy", () => {
     const onDecision = vi.fn();
     render(
@@ -24,19 +26,51 @@ describe("InterceptOverlay", () => {
     expect(onDecision).not.toHaveBeenCalled();
   });
 
-  it("emits APPROVE and DENY", () => {
+  it("emits APPROVE and DENY with the card's id once Approve has armed", () => {
+    vi.useFakeTimers();
     const onDecision = vi.fn();
     render(
       <InterceptOverlay
-        intercept={{ id: "i", agent: "claude", command: "npm test" }}
+        intercept={{ id: "i", agent: "claude", command: "npm test", approvalId: "a_1", complete: true }}
         busy={false}
         onDecision={onDecision}
       />,
     );
+    act(() => vi.advanceTimersByTime(APPROVE_ARM_MS));
     fireEvent.click(screen.getByRole("button", { name: /approve/i }));
     fireEvent.click(screen.getByRole("button", { name: /deny/i }));
-    expect(onDecision).toHaveBeenNthCalledWith(1, "APPROVE");
-    expect(onDecision).toHaveBeenNthCalledWith(2, "DENY");
+    expect(onDecision).toHaveBeenNthCalledWith(1, "APPROVE", "a_1");
+    expect(onDecision).toHaveBeenNthCalledWith(2, "DENY", "a_1");
+  });
+
+  it("names an older CLI's intercept by the phone's own id", () => {
+    vi.useFakeTimers();
+    const onDecision = vi.fn();
+    render(<InterceptOverlay intercept={{ id: "sess_1:42", agent: "claude", command: "ls" }} busy={false} onDecision={onDecision} />);
+    act(() => vi.advanceTimersByTime(APPROVE_ARM_MS));
+    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+    expect(onDecision).toHaveBeenCalledWith("APPROVE", "sess_1:42");
+  });
+
+  it("re-arms Approve when a different dialog takes the card", () => {
+    vi.useFakeTimers();
+    const onDecision = vi.fn();
+    const card = (approvalId: string) => (
+      <InterceptOverlay intercept={{ id: "i", agent: "claude", command: "ls", approvalId, complete: true }} busy={false} onDecision={onDecision} />
+    );
+    const { rerender } = render(card("a_1"));
+    const approveButton = () => screen.getByRole("button", { name: /approve/i }) as HTMLButtonElement;
+    expect(approveButton().disabled).toBe(true);
+    act(() => vi.advanceTimersByTime(APPROVE_ARM_MS));
+    expect(approveButton().disabled).toBe(false);
+    rerender(card("a_2"));
+    // An in-flight tap aimed at a_1 must not land on a_2's Approve.
+    expect(approveButton().disabled).toBe(true);
+    fireEvent.click(approveButton());
+    expect(onDecision).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(APPROVE_ARM_MS));
+    fireEvent.click(approveButton());
+    expect(onDecision).toHaveBeenCalledWith("APPROVE", "a_2");
   });
 
   it("is Deny-only, and says why, when the CLI could not read the whole dialog", () => {
@@ -51,7 +85,7 @@ describe("InterceptOverlay", () => {
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.getByText(/couldn't read the whole dialog/i)).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /deny/i }));
-    expect(onDecision).toHaveBeenCalledWith("DENY");
+    expect(onDecision).toHaveBeenCalledWith("DENY", "a_1");
   });
 });
 

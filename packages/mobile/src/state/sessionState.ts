@@ -4,6 +4,14 @@ export type SessionPhase = "need-pairing" | "connecting" | "live" | "closed";
 
 export const GAP_MARKER = "\n[connection lost — output during the gap was not captured]\n";
 
+/**
+ * The name an answer gives the intercept it is for: the CLI's approval id, or for an older CLI
+ * that sends none, the phone's own key.
+ */
+export function interceptKey(intercept: InterceptState): string {
+  return intercept.approvalId ?? intercept.id;
+}
+
 export interface InterceptState {
   /** The phone's own key for this intercept (UI only). */
   id: string;

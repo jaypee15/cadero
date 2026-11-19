@@ -1,6 +1,8 @@
 "use client";
 
-import type { InterceptState } from "../state/sessionState.js";
+import { useEffect, useState } from "react";
+import { interceptKey, type InterceptState } from "../state/sessionState";
+import { APPROVE_ARM_MS } from "./ApprovalCard";
 
 const INCOMPLETE_WARNING = "Couldn't read the whole dialog — approve it at your desk, or deny it here.";
 
@@ -11,11 +13,21 @@ export function InterceptOverlay({
 }: {
   intercept: InterceptState;
   busy: boolean;
-  onDecision(decision: "APPROVE" | "DENY"): void;
+  /** `interceptId` names the intercept this card showed when it was tapped. */
+  onDecision(decision: "APPROVE" | "DENY", interceptId: string): void;
 }) {
   // Same rule as the machine ApprovalCard: Approve only when the whole dialog was read. Older
   // CLIs send no completeness and keep their Approve button.
   const approvable = intercept.complete !== false;
+  const cardId = interceptKey(intercept);
+  // A tap aimed at the previous card must not land on the Approve of the dialog that replaced it.
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    setArmed(false);
+    if (!approvable) return;
+    const timer = setTimeout(() => setArmed(true), APPROVE_ARM_MS);
+    return () => clearTimeout(timer);
+  }, [cardId, approvable]);
   return (
     <div className="fixed inset-0 z-50 flex items-end bg-slate-950/80 p-4 pb-8">
       <div className="w-full rounded-2xl bg-slate-800 p-5 shadow-2xl">
@@ -30,8 +42,8 @@ export function InterceptOverlay({
           {approvable && (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => onDecision("APPROVE")}
+              disabled={busy || !armed}
+              onClick={() => onDecision("APPROVE", cardId)}
               className="rounded-xl bg-emerald-600 px-4 py-4 text-base font-semibold text-white disabled:opacity-40"
             >
               Approve
@@ -40,7 +52,7 @@ export function InterceptOverlay({
           <button
             type="button"
             disabled={busy}
-            onClick={() => onDecision("DENY")}
+            onClick={() => onDecision("DENY", cardId)}
             className="rounded-xl bg-rose-600 px-4 py-4 text-base font-semibold text-white disabled:opacity-40"
           >
             Deny
