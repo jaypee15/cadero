@@ -36,19 +36,26 @@ export interface RunOptions {
   waitForEnter?: () => Promise<void>;
 }
 
-/** Resolves on the first Enter typed on `stdin`; at once when it is not a terminal. */
+/**
+ * Resolves on the first Enter typed on `stdin`, or at end of input (Ctrl-D on an empty line):
+ * either way the user is done looking at the QR. At once when stdin is not a terminal.
+ */
 function waitForEnterOn(stdin: TerminalIO["stdin"]): Promise<void> {
   if (!stdin.isTTY) return Promise.resolve();
   return new Promise((resolve) => {
-    const onData = (data: Buffer | string) => {
-      const text = typeof data === "string" ? data : data.toString("utf8");
-      if (!/[\r\n]/.test(text)) return;
+    const done = () => {
       stdin.off("data", onData);
+      stdin.off("end", done);
       // Released so the launcher can take the terminal over.
       stdin.pause();
       resolve();
     };
+    const onData = (data: Buffer | string) => {
+      const text = typeof data === "string" ? data : data.toString("utf8");
+      if (/[\r\n]/.test(text)) done();
+    };
     stdin.on("data", onData);
+    stdin.on("end", done);
     stdin.resume();
   });
 }

@@ -77,6 +77,9 @@ class FakeSocket implements BridgeSocket {
       .map((e) => (e.event === "TERMINAL_DATA" ? e.payload.chunk : ""))
       .join("");
   }
+  refusals(sessionId: string): string[] {
+    return this.sent.flatMap((e) => (e.event === "PROMPT_REFUSED" && e.meta.session_id === sessionId ? [e.payload.reason] : []));
+  }
 }
 
 function bash(id: string, script: string): HostedSession {
@@ -315,7 +318,8 @@ describe("MachineBridge approvals", () => {
 
     socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "sneaky" } });
     socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: "a_wrong", decision: "APPROVE" } });
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => socket.refusals(id).length > 0);
+    expect(socket.refusals(id)).toEqual(["approval-pending"]);
     expect(socket.terminal(id)).not.toContain("key=[");
     expect(session.pendingApproval?.id).toBe(approvalId);
 
@@ -391,11 +395,13 @@ describe("MachineBridge approval hardening", () => {
     session.deskWrite("\u001b"); // answered at the desk: first byte of the agent's read
     await until(() => socket.sent.some((e) => e.event === "APPROVAL_CLEARED"));
     socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "" } });
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => socket.refusals(id).length > 0);
+    expect(socket.refusals(id)).toEqual(["approval-just-cleared"]);
     expect(socket.terminal(id)).not.toContain("got=[");
     t += 2000;
     socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "" } });
     await until(() => socket.terminal(id).includes("got=[1b0d]"));
+    expect(socket.refusals(id)).toEqual(["approval-just-cleared"]);
     expect(pending.payload.approval_id).toBeTruthy();
     await bridge.stop();
   });
@@ -435,7 +441,8 @@ describe("MachineBridge approval hardening", () => {
     expect(session.pendingApproval).toBeUndefined();
     t += 5000; // well past the hold
     socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: "x" } });
-    await new Promise((r) => setTimeout(r, 300));
+    await until(() => socket.refusals(id).length > 0);
+    expect(socket.refusals(id)).toEqual(["approval-pending"]);
     expect(socket.terminal(id)).not.toContain("key=[78]");
     expect(session.dialogOnScreen).toBe(true);
     await bridge.stop();
@@ -503,15 +510,17 @@ describe("MachineBridge phone prompts", () => {
     bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
     const prompt = (text: string) => socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: text } });
-    return { pty, session, bridge, prompt };
+    const refusals = () => socket.refusals(id);
+    return { pty, session, bridge, prompt, refusals };
   }
 
   it("a prompt arriving while a dialog's bytes are delivered but not yet parsed is not written", async () => {
-    const { pty, bridge, prompt } = await setup();
+    const { pty, bridge, prompt, refusals } = await setup();
     pty.emit(fixtureOutput("claude-bash")); // the desk may show the dialog already
     prompt("1 then do something else"); // its "1" would answer the dialog
     await new Promise((r) => setTimeout(r, 1300));
     expect(pty.writes).toEqual([]);
+    expect(refusals()).toEqual(["approval-pending"]);
     await bridge.stop();
   });
 
@@ -546,6 +555,55 @@ describe("MachineBridge phone prompts", () => {
     releaseFirst(true);
     await until(() => pty.writes.length === 2, 2000);
     expect(pty.writes).toEqual(["first\r", "second\r"]);
+    await bridge.stop();
+  });
+
+  it("drops a prompt and tells the phone when the screen never settles within the wait", async () => {
+    const { pty, bridge, prompt, refusals } = await setup();
+    pty.emit("\u001b[?2026h\rWorking…"); // a synchronized update the agent never closes; no dialog
+    prompt("next task");
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(pty.writes).toEqual([]);
+    expect(refusals()).toEqual(["screen-busy"]);
+    await bridge.stop();
+  });
+
+  it("keeps at most 4 prompts in line and refuses the rest with queue-full", async () => {
+    const { pty, session, bridge, prompt, refusals } = await setup();
+    // No prompt's wait ends until the test releases them all.
+    const releases: Array<(settled: boolean) => void> = [];
+    session.whenSettled = () => new Promise<boolean>((resolve) => releases.push(resolve));
+    for (const text of ["p1", "p2", "p3", "p4", "p5", "p6"]) prompt(text);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(refusals()).toEqual(["queue-full", "queue-full"]);
+    expect(pty.writes).toEqual([]);
+    while (pty.writes.length < 4) {
+      await until(() => releases.length > 0, 1000);
+      releases.shift()!(true);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(pty.writes).toEqual(["p1\r", "p2\r", "p3\r", "p4\r"]);
+    // The line drained: a new prompt is accepted again.
+    prompt("p7");
+    await until(() => releases.length > 0, 1000);
+    releases.shift()!(true);
+    await until(() => pty.writes.length === 5, 1000);
+    expect(pty.writes.at(-1)).toBe("p7\r");
+    expect(refusals()).toEqual(["queue-full", "queue-full"]);
+    await bridge.stop();
+  });
+
+  it("says nothing about a prompt whose session ended while it waited", async () => {
+    const { pty, session, bridge, prompt, refusals } = await setup();
+    let release!: (settled: boolean) => void;
+    session.whenSettled = () => new Promise<boolean>((resolve) => (release = resolve));
+    prompt("too late");
+    await new Promise((r) => setTimeout(r, 20));
+    bridge.handleChange({ type: "ended", id: session.id, code: 0 });
+    release(false); // an exited session's screen never settles
+    await new Promise((r) => setTimeout(r, 50));
+    expect(refusals()).toEqual([]);
+    expect(pty.writes).toEqual([]);
     await bridge.stop();
   });
 });

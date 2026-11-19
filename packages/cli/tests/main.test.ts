@@ -2,10 +2,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/main.js";
 import { DaemonConnection } from "../src/daemon/client.js";
 import { DAEMON_PROTOCOL } from "../src/daemon/ipc.js";
+import type { TerminalIO } from "../src/launcher.js";
 import { CADERO_VERSION } from "../src/version.js";
 
 let dir: string | undefined;
@@ -13,6 +15,13 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
 });
+
+/** A terminal whose stdin the test types into (or closes, as Ctrl-D does). */
+function fakeTerminal(errs: string[]): { io: TerminalIO; stdin: PassThrough & { isTTY: boolean } } {
+  const stdin = Object.assign(new PassThrough(), { isTTY: true });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  return { io: { stdin, stdout, stderr: (line) => errs.push(line) }, stdin };
+}
 
 function fakeFetch(routes: Record<string, { status: number; body: unknown }>): typeof fetch {
   return (async (input: RequestInfo | URL) => {
@@ -201,6 +210,8 @@ describe("runCli", () => {
     }) as typeof fetch;
     const lines: string[] = [];
     const errs: string[] = [];
+    // What had been printed when each daemon connection was asked for.
+    const connects: Array<{ stdout: string; stderr: string }> = [];
     const code = await runCli(["start"], {
       caderoDir: dir,
       env: { PATH: "/usr/bin:/bin" },
@@ -208,9 +219,17 @@ describe("runCli", () => {
       isTTY: true,
       stdout: (l) => lines.push(l),
       stderr: (l) => errs.push(l),
-      connect: async () => null,
+      connect: async () => {
+        connects.push({ stdout: lines.join("\n"), stderr: errs.join("\n") });
+        return null;
+      },
       waitForEnter: async () => undefined,
     });
+    // The daemon is told about the new machine once it is saved, before the agent starts.
+    expect(connects.length).toBeGreaterThanOrEqual(1);
+    expect(connects[0]!.stdout).toContain("You only need to do this once");
+    expect(connects[0]!.stderr).not.toContain("cadero start now runs");
+    expect(errs[0]).toBe("Could not reach the Cadero daemon — phone access starts the next time you run `cadero claude`.");
     expect(urls).toEqual(["https://cadero.dev/v1/machines"]);
     expect(JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")).roomId).toBe("mach_0000000000000001");
     expect(lines.join("\n")).toContain("t=m");
@@ -275,7 +294,52 @@ describe("runCli", () => {
     });
     expect(code).toBe(127);
     expect(waited).toBe(0);
-    expect(lines.join("\n")).not.toContain("Press Enter");
+    const text = lines.join("\n");
+    expect(text).not.toContain("Press Enter");
+    // Neither the QR nor the pairing payload (which carries the machine key) reaches a non-terminal.
+    const key = JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")).key as string;
+    expect(text).toContain("Run this in a terminal to see the pairing QR code.");
+    expect(text).not.toContain("cadero://");
+    expect(text).not.toContain(key);
+    expect(text).not.toMatch(/[▀▄█]/);
+  });
+
+  describe("first-run start reading the terminal", () => {
+    async function firstRun(act: (stdin: PassThrough) => void) {
+      dir = mkdtempSync(join(tmpdir(), "cadero-main-"));
+      writeFileSync(join(dir, "credentials.json"), JSON.stringify({ githubToken: "gho_x" }));
+      const fetchImpl = (async () =>
+        new Response(JSON.stringify({ room_id: "mach_0000000000000001" }), { status: 200 })) as typeof fetch;
+      const lines: string[] = [];
+      const errs: string[] = [];
+      const { io, stdin } = fakeTerminal(errs);
+      let settled = false;
+      const run = runCli(["start"], {
+        caderoDir: dir,
+        env: { PATH: "/usr/bin:/bin" },
+        fetchImpl,
+        isTTY: true,
+        io,
+        stdout: (l) => lines.push(l),
+        stderr: (l) => errs.push(l),
+        connect: async () => null,
+      }).finally(() => (settled = true));
+      for (let i = 0; i < 100 && !lines.join("\n").includes("Press Enter"); i += 1) await new Promise((r) => setTimeout(r, 10));
+      expect(lines.join("\n")).toContain("Press Enter once you've scanned the code");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(settled).toBe(false);
+      act(stdin);
+      expect(await run).toBe(127);
+      expect(errs.join("\n")).toContain("'claude' not found on PATH");
+    }
+
+    it("Enter on the terminal ends the wait and starts the agent", async () => {
+      await firstRun((stdin) => stdin.write("\r"));
+    });
+
+    it("Ctrl-D (end of input) ends the wait and still starts the agent", async () => {
+      await firstRun((stdin) => stdin.end());
+    });
   });
 
   it("start on a paired machine shows no QR and goes straight to the agent", async () => {
