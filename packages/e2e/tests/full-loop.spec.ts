@@ -162,7 +162,9 @@ test("codex: a real command dialog surfaces on the phone and approves", async ({
   await page.getByRole("button", { name: /approve/i }).click();
   // Codex approves with "y".
   await expectTerminalText(page, "APPROVED-RESULT", 30000);
-  // Once the dialog is gone, phone prompts reach the agent again.
+  // Once the dialog is gone, phone prompts reach the agent again, after the CLI's hold: a prompt
+  // sent right as a dialog closes is dropped, since its Enter or digit could answer the next one.
+  await page.waitForTimeout(2500);
   await sendPrompt(page, "hello codex");
   await expectTerminalText(page, "ECHO:hello codex", 30000);
 });
