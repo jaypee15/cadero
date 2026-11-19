@@ -299,9 +299,10 @@ afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
 /**
  * A fake Claude that prints the real claude-bash capture (a Bash permission dialog at 120x40),
  * reads one key, then clears the screen as the real agent removes its dialog once answered.
+ * READY, drawn below the dialog, marks that every byte of the capture has been delivered.
  */
-const FAKE_CLAUDE =
-  'stty raw -echo; cat "$DIALOG"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5';
+const READY = "#fixture-done";
+const FAKE_CLAUDE = `stty raw -echo; cat "$DIALOG"; printf "\\033[38;1H${READY}"; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5`;
 
 function approvalSession(id: string, script: string, onApproval: (e: ApprovalEvent) => void): HostedSession {
   return new HostedSession({
@@ -320,6 +321,11 @@ function internals(session: HostedSession): Internals {
   return session as unknown as Internals;
 }
 
+/** The whole capture is delivered and parsed: an answer now sees the dialog the desk shows. */
+async function dialogReady(session: HostedSession, observer: RecordingClient): Promise<void> {
+  await observer.until((c) => c.output().includes(READY) && session.settled && session.pendingApproval !== undefined);
+}
+
 describe("HostedSession approvals", () => {
   it("raises a pending approval from the rendered screen and answers it with the approve key", async () => {
     const events: ApprovalEvent[] = [];
@@ -327,7 +333,7 @@ describe("HostedSession approvals", () => {
     session.start();
     const observer = new RecordingClient();
     session.observe(observer);
-    await observer.until(() => session.pendingApproval !== undefined);
+    await dialogReady(session, observer);
     const id = session.pendingApproval!.id;
     expect(session.pendingApproval).toMatchObject({ agent: "claude", command: "touch spike.txt", complete: true });
     expect(session.pendingApproval!.prompt.split("\n")[0]).toBe("Bash command");
@@ -385,6 +391,22 @@ describe("HostedSession screen", () => {
     expect(frames).toBe(3);
   });
 
+  it("whenSettled waits for parsed output outside a synchronized update, and gives up on timeout or exit", async () => {
+    const { session, pty } = fakeSession();
+    expect(session.settled).toBe(true);
+    pty.dataCb("x".repeat(5000));
+    expect(session.settled).toBe(false); // delivered, not parsed yet
+    await expect(session.whenSettled(1000)).resolves.toBe(true);
+    pty.dataCb("\u001b[?2026hspinner");
+    await expect(session.whenSettled(100)).resolves.toBe(false);
+    setTimeout(() => pty.dataCb("\u001b[?2026l"), 50);
+    await expect(session.whenSettled(1000)).resolves.toBe(true);
+    pty.dataCb("\u001b[?2026h");
+    setTimeout(() => pty.exitCb(0), 50);
+    await expect(session.whenSettled(1000)).resolves.toBe(false);
+    expect(session.settled).toBe(false);
+  });
+
   it("follows the PTY size and ignores sizes below one cell", () => {
     const { session } = fakeSession();
     session.resize(100, 30);
@@ -434,7 +456,7 @@ describe("HostedSession screen", () => {
     session.start();
     const observer = new RecordingClient();
     session.observe(observer);
-    await observer.until(() => session.pendingApproval !== undefined);
+    await dialogReady(session, observer);
     internals(session).screen.snapshot = () => {
       throw new Error("screen bug");
     };

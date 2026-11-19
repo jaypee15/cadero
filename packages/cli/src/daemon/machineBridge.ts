@@ -26,6 +26,8 @@ export interface MachineBridgeOptions {
 }
 
 const PROMPT_HOLD_MS = 2000;
+/** How long a phone prompt waits for the session's screen to catch up with its output. */
+const PROMPT_SETTLE_MS = 1000;
 
 /**
  * The daemon's one encrypted link to the phone: every hosted session is
@@ -37,6 +39,8 @@ export class MachineBridge {
   private readonly observers = new Map<string, HostedClient>();
   private stopped = false;
   private readonly clearedAt = new Map<string, number>();
+  /** Per session, the last prompt in line: prompts are delivered one at a time, in arrival order. */
+  private readonly promptQueue = new Map<string, Promise<void>>();
 
   constructor(opts: MachineBridgeOptions) {
     this.opts = opts;
@@ -80,6 +84,7 @@ export class MachineBridge {
       this.observers.delete(change.id);
       // Session ids are never reused; the hold timestamp would only pile up.
       this.clearedAt.delete(change.id);
+      this.promptQueue.delete(change.id);
     }
     this.sendState();
   }
@@ -174,19 +179,50 @@ export class MachineBridge {
         // A false return (stale id, or approve on an incomplete card) is ignored.
         session.answerApproval(event.payload.approval_id, event.payload.decision);
         return;
-      case "EXECUTE_AGENT_PROMPT":
-        // A prompt typed into an open dialog would answer it. The screen is the primary gate: a
-        // dialog can be drawn with no card (answered but not yet repainted, or redrawn unseen).
-        if (session.dialogOnScreen) return;
-        if (session.pendingApproval) return;
-        // Right after a dialog closes, a prompt's Enter or digit could answer the next one.
-        if ((this.opts.now ?? Date.now)() - (this.clearedAt.get(session.id) ?? -Infinity) < PROMPT_HOLD_MS) return;
-        // Same write as `cadero start`: prompt text into the agent's input, then Enter.
-        session.write(`${sanitizePrompt(event.payload.prompt)}\r`);
+      case "EXECUTE_AGENT_PROMPT": {
+        const text = sanitizePrompt(event.payload.prompt);
+        const previous = this.promptQueue.get(session.id) ?? Promise.resolve();
+        const next = previous.then(() => this.deliverPrompt(session, text));
+        this.promptQueue.set(session.id, next);
+        void next.finally(() => {
+          if (this.promptQueue.get(session.id) === next) this.promptQueue.delete(session.id);
+        });
         return;
+      }
       default:
         return;
     }
+  }
+
+  /**
+   * Writes a phone prompt only onto a screen that shows everything the agent printed, and only if
+   * no dialog is there: its first character could answer one (Claude "1", Codex "y"). Delivered
+   * but unparsed output may be a dialog the desk already shows, so the prompt first waits for
+   * the screen to settle. Never rejects.
+   */
+  private async deliverPrompt(session: HostedSession, text: string): Promise<void> {
+    try {
+      const settled = await session.whenSettled(PROMPT_SETTLE_MS);
+      // Re-checked in the same turn as the write: nothing can arrive in between.
+      if (this.stopped || !settled || !this.promptAllowed(session)) {
+        // Task 5: tell the phone with PROMPT_REFUSED.
+        return;
+      }
+      // Same write as `cadero start`: prompt text into the agent's input, then Enter.
+      session.write(`${text}\r`);
+    } catch {
+      // A closed PTY: the agent is gone.
+    }
+  }
+
+  private promptAllowed(session: HostedSession): boolean {
+    if (!session.settled) return false;
+    // A prompt typed into an open dialog would answer it. The screen is the primary gate: a
+    // dialog can be drawn with no card (answered but not yet repainted, or redrawn unseen).
+    if (session.dialogOnScreen) return false;
+    if (session.pendingApproval) return false;
+    // Right after a dialog closes, a prompt's Enter or digit could answer the next one.
+    return (this.opts.now ?? Date.now)() - (this.clearedAt.get(session.id) ?? -Infinity) >= PROMPT_HOLD_MS;
   }
 
   private trySend(event: WireEvent): void {

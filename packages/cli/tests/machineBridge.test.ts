@@ -7,6 +7,7 @@ import { generateSessionKey, type WireEvent } from "@cadero/protocol";
 import { CaderoSocket } from "../src/socket.js";
 import { HostedSession } from "../src/daemon/hostedSession.js";
 import { MachineBridge, type BridgeSocket } from "../src/daemon/machineBridge.js";
+import type { PtySession } from "../src/pty.js";
 import { fixtureOutput } from "./fixtures/replay.js";
 
 const cleanups: Array<() => void> = [];
@@ -23,6 +24,22 @@ beforeAll(() => {
   writeFileSync(claudeBash, fixtureOutput("claude-bash"));
 });
 afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
+
+/** Drawn below the dialog after the capture: every byte of it has been delivered. */
+const READY = "#fixture-done";
+const MARK_READY = `printf "\\033[38;1H${READY}"`;
+
+/**
+ * Waits until the whole capture is delivered and parsed and a card matching `want` is the
+ * latest one: an answer then sees the dialog the desk shows, not a screen with bytes still queued.
+ */
+async function dialogReady(socket: FakeSocket, session: HostedSession, want: (e: WireEvent) => boolean = () => true) {
+  const cards = () => socket.sent.filter((e) => e.event === "APPROVAL_PENDING" && want(e));
+  await until(() => socket.terminal(session.id).includes(READY) && session.settled && cards().length > 0 && session.pendingApproval?.id === (cards().at(-1) as { payload: { approval_id: string } }).payload.approval_id);
+  const pending = cards().at(-1)!;
+  if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+  return pending;
+}
 
 /** A Claude session at the capture's size, printing what `script` prints; $DIALOG is the capture. */
 function claudeSession(id: string, script: string, onApproval: ConstructorParameters<typeof HostedSession>[0]["onApproval"]): HostedSession {
@@ -262,9 +279,9 @@ describe("MachineBridge", () => {
 });
 
 describe("MachineBridge approvals", () => {
-  const complete = 'cat "$DIALOG"';
+  const complete = `cat "$DIALOG"; ${MARK_READY}`;
   // Text the model printed below the dialog that imitates its question makes the dialog unprovable.
-  const incomplete = `${complete}; printf "\\033[28;1H Do you want to proceed?"`;
+  const incomplete = `cat "$DIALOG"; printf "\\033[28;1H Do you want to proceed?"; ${MARK_READY}`;
   const agent = (print: string) =>
     `stty raw -echo; ${print}; k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; sleep 5`;
 
@@ -280,10 +297,7 @@ describe("MachineBridge approvals", () => {
     bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
     // The planted text can arrive in a later chunk than the dialog, superseding a first complete card.
-    const wanted = (e: WireEvent) => e.event === "APPROVAL_PENDING" && e.payload.complete === wantComplete;
-    await until(() => socket.sent.some(wanted));
-    const pending = socket.sent.filter(wanted).at(-1)!;
-    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    const pending = await dialogReady(socket, session, (e) => e.event === "APPROVAL_PENDING" && e.payload.complete === wantComplete);
     return { bridge, socket, session, id, pending };
   }
 
@@ -354,7 +368,7 @@ describe("MachineBridge bookkeeping", () => {
 describe("MachineBridge approval hardening", () => {
   // The first key answers the dialog, which then leaves the screen; the second is what follows it.
   const byte = 'dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"';
-  const script = `stty raw -echo; cat "$DIALOG"; a="$(${byte})"; printf "\\033[2J\\033[H"; b="$(${byte})"; printf "got=[%s%s]\\r\\n" "$a" "$b"; sleep 5`;
+  const script = `stty raw -echo; cat "$DIALOG"; ${MARK_READY}; a="$(${byte})"; printf "\\033[2J\\033[H"; b="$(${byte})"; printf "got=[%s%s]\\r\\n" "$a" "$b"; sleep 5`;
 
   async function setup(now: () => number) {
     const sessions = new Map<string, HostedSession>();
@@ -367,9 +381,7 @@ describe("MachineBridge approval hardening", () => {
     sessions.set(id, session);
     bridge = new MachineBridge({ label: "M", socket, now, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
-    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
-    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
-    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    const pending = await dialogReady(socket, session);
     return { bridge, socket, session, id, pending };
   }
 
@@ -405,7 +417,7 @@ describe("MachineBridge approval hardening", () => {
   it("an answered dialog the agent leaves drawn blocks phone prompts, though no card is pending", async () => {
     // This agent takes the key but never repaints: the dialog stays on screen. Its report goes
     // below the dialog so the dialog itself is untouched.
-    const stays = `stty raw -echo; cat "$DIALOG"; while :; do k="$(${byte})"; [ -n "$k" ] || break; printf "\\033[36;1Hkey=[%s]" "$k"; done`;
+    const stays = `stty raw -echo; cat "$DIALOG"; ${MARK_READY}; while :; do k="$(${byte})"; [ -n "$k" ] || break; printf "\\033[36;1Hkey=[%s]" "$k"; done`;
     let t = 1000;
     const sessions = new Map<string, HostedSession>();
     const socket = new FakeSocket();
@@ -417,9 +429,7 @@ describe("MachineBridge approval hardening", () => {
     sessions.set(id, session);
     bridge = new MachineBridge({ label: "M", socket, now: () => t, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
     await bridge.start();
-    await until(() => socket.sent.some((e) => e.event === "APPROVAL_PENDING"));
-    const pending = socket.sent.find((e) => e.event === "APPROVAL_PENDING")!;
-    if (pending.event !== "APPROVAL_PENDING") throw new Error("unreachable");
+    const pending = await dialogReady(socket, session);
     socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: pending.payload.approval_id, decision: "APPROVE" } });
     await until(() => socket.terminal(id).includes("key=[31]"));
     expect(session.pendingApproval).toBeUndefined();
@@ -445,6 +455,97 @@ describe("MachineBridge approval hardening", () => {
     expect(last.meta.session_id).toBe(id);
     expect(last.payload.prompt).toBe(pending.payload.prompt);
     expect(last.payload.complete).toBe(true);
+    await bridge.stop();
+  });
+});
+
+/** A PTY the test drives by hand: output is delivered exactly when the test says. */
+class ScriptedPty implements PtySession {
+  pid = 4243;
+  writes: string[] = [];
+  private dataCb: (c: string) => void = () => undefined;
+  private exitCb: (c: number) => void = () => undefined;
+  onData(cb: (c: string) => void): void {
+    this.dataCb = cb;
+  }
+  onExit(cb: (c: number) => void): void {
+    this.exitCb = cb;
+  }
+  emit(chunk: string): void {
+    this.dataCb(chunk);
+  }
+  exit(code: number): void {
+    this.exitCb(code);
+  }
+  write(data: string): void {
+    this.writes.push(data);
+  }
+  resize(): void {}
+  kill(): void {
+    this.exit(0);
+  }
+}
+
+describe("MachineBridge phone prompts", () => {
+  async function setup(agent: "claude" | "codex" = "claude") {
+    const pty = new ScriptedPty();
+    const sessions = new Map<string, HostedSession>();
+    const socket = new FakeSocket();
+    let bridge!: MachineBridge;
+    const id = "s_prompt";
+    const session = new HostedSession({
+      id, agent, command: "fake", args: [], cwd: "/tmp", env: {}, cols: 120, rows: 40, spawn: () => pty,
+      onApproval: (event) => bridge.handleChange({ type: "approval", id, event }),
+    });
+    session.start();
+    cleanups.push(() => session.kill());
+    sessions.set(id, session);
+    bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
+    await bridge.start();
+    const prompt = (text: string) => socket.receive({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: id }, payload: { prompt: text } });
+    return { pty, session, bridge, prompt };
+  }
+
+  it("a prompt arriving while a dialog's bytes are delivered but not yet parsed is not written", async () => {
+    const { pty, bridge, prompt } = await setup();
+    pty.emit(fixtureOutput("claude-bash")); // the desk may show the dialog already
+    prompt("1 then do something else"); // its "1" would answer the dialog
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(pty.writes).toEqual([]);
+    await bridge.stop();
+  });
+
+  it("is written within the wait while the agent keeps redrawing a spinner", async () => {
+    const { pty, bridge, prompt } = await setup();
+    let n = 0;
+    const frames = ["⠋", "⠙", "⠹", "⠸"];
+    const spinner = setInterval(() => pty.emit(`\u001b[?2026h\r${frames[n++ % 4]} Working…\u001b[?2026l`), 15);
+    try {
+      await new Promise((r) => setTimeout(r, 100));
+      prompt("next task");
+      await until(() => pty.writes.length > 0, 1000);
+      expect(pty.writes).toEqual(["next task\r"]);
+    } finally {
+      clearInterval(spinner);
+    }
+    await bridge.stop();
+  });
+
+  it("writes prompts in the order they arrived, even when a later one finds the screen settled first", async () => {
+    const { pty, session, bridge, prompt } = await setup();
+    // The first prompt's wait for a settled screen ends only when the test says so.
+    let releaseFirst!: (settled: boolean) => void;
+    const realWhenSettled = session.whenSettled.bind(session);
+    let calls = 0;
+    session.whenSettled = (timeoutMs: number) =>
+      ++calls === 1 ? new Promise<boolean>((resolve) => (releaseFirst = resolve)) : realWhenSettled(timeoutMs);
+    prompt("first");
+    prompt("second"); // the screen is settled: nothing but the queue holds it back
+    await new Promise((r) => setTimeout(r, 100));
+    expect(pty.writes).toEqual([]);
+    releaseFirst(true);
+    await until(() => pty.writes.length === 2, 2000);
+    expect(pty.writes).toEqual(["first\r", "second\r"]);
     await bridge.stop();
   });
 });

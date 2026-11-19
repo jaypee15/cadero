@@ -37,6 +37,7 @@ export class HostedSession {
   /** Enough for a reattach to show context; full TUIs redraw anyway. */
   static readonly SCROLLBACK_LIMIT = 65536;
   private static readonly REDRAW_NUDGE_MS = 50;
+  private static readonly SETTLE_POLL_MS = 10;
   readonly id: string;
   readonly agent: AgentName;
   readonly cwd: string;
@@ -238,6 +239,36 @@ export class HostedSession {
 
   get pendingApproval(): PendingApproval | undefined {
     return this.watcher?.current;
+  }
+
+  /**
+   * Every delivered byte is on the screen model and the agent is not mid synchronized update:
+   * the screen is what the desk shows. False once the agent has exited.
+   */
+  get settled(): boolean {
+    if (this.exited || !this.screen) return false;
+    try {
+      return this.screen.idle() && !this.screen.inSyncUpdate();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolves true as soon as the screen is settled, false on timeout or exit. Working agents
+   * repaint constantly, but parsing keeps up, so the screen is settled most of the time.
+   */
+  whenSettled(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve) => {
+      const check = () => {
+        if (this.exited) return resolve(false);
+        if (this.settled) return resolve(true);
+        if (Date.now() >= deadline) return resolve(false);
+        setTimeout(check, HostedSession.SETTLE_POLL_MS);
+      };
+      check();
+    });
   }
 
   /**

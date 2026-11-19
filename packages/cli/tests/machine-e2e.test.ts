@@ -225,7 +225,9 @@ describe("phone approvals end to end", () => {
   // is answerable from the phone. Keys are read as hex bytes: bash's read would turn a CR into LF.
   // Reports every byte it receives, so a key that leaked to the agent cannot hide unread in the pty,
   // and clears the screen on each, as the real agent removes its dialog once answered.
-  const FAKE_AGENT = `stty raw -echo; cat "$DIALOG"; while :; do k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; [ -n "$k" ] || break; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; done`;
+  // READY, drawn below the dialog, marks that every byte of the capture has been delivered.
+  const READY = "#fixture-done";
+  const FAKE_AGENT = `stty raw -echo; cat "$DIALOG"; printf "\\033[38;1H${READY}"; while :; do k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n")"; [ -n "$k" ] || break; printf "\\033[2J\\033[Hkey=[%s]\\r\\n" "$k"; done`;
   const keyCount = (events: WireEvent[], id: string) => terminal(events, id).split("key=[").length - 1;
 
   async function dialogSession() {
@@ -241,6 +243,9 @@ describe("phone approvals end to end", () => {
     await until(() => daemon.server.listSessions().length === 1, "daemon hosts the session");
     const id = daemon.server.listSessions()[0]!.id;
     await until(() => daemon.server.getSession(id)?.pendingApproval !== undefined, "dialog pending on the daemon");
+    // An answer is refused while delivered output is unparsed, so let the whole capture land first.
+    const hosted = daemon.server.getSession(id)!;
+    await until(() => hosted.settled && hosted.remoteReplay().includes(READY), "capture parsed on the daemon");
     const { phone, phoneEvents } = await s.connectPhone();
     // The daemon's relay join can still be in flight here; the relay then flushes the
     // pushes it queued (states from before the dialog, the dialog's own APPROVAL_PENDING)
