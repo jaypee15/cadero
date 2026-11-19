@@ -1,4 +1,4 @@
-import type { AgentName } from "../intercept.js";
+import type { AgentName } from "../agents.js";
 import type { ScreenSnapshot } from "./screen.js";
 
 /** The card text's cap (APPROVAL_PENDING.prompt). A longer dialog is never approvable. */

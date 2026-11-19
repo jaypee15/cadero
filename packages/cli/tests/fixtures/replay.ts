@@ -43,9 +43,16 @@ export async function replay(
   return screen;
 }
 
-/** Everything the agent printed in a capture, for a fake agent to print into a real PTY. */
-export function fixtureOutput(name: string): string {
-  return loadFixture(name)
-    .map((ev) => ("data" in ev ? ev.data : ""))
-    .join("");
+/**
+ * Everything the agent printed in a capture, for a fake agent to print into a real PTY. With
+ * `beforeInput`, only what it printed before the driver's input of that number (0-based) was typed.
+ */
+export function fixtureOutput(name: string, beforeInput = Infinity): string {
+  let inputs = 0;
+  let out = "";
+  for (const ev of loadFixture(name)) {
+    if ("input" in ev && inputs++ === beforeInput) break;
+    if ("data" in ev) out += ev.data;
+  }
+  return out;
 }

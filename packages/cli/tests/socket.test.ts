@@ -12,6 +12,7 @@ import { createServer } from "@cadero/relay/server.js";
 import { createRoomStore } from "@cadero/relay/rooms.js";
 import { CaderoSocket, HEARTBEAT_INTERVAL_MS, STALE_AFTER_MS } from "../src/socket.js";
 import { AgentSession } from "../src/session.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 const redisUrl = "redis://127.0.0.1:6379";
 
@@ -235,9 +236,12 @@ describe("deny path through the relay", () => {
   it("writes the ESC keystroke into the pty when the phone denies", async () => {
     const dir = mkdtempSync(join(tmpdir(), "cadero-deny-"));
     const agent = join(dir, "stub-agent.sh");
+    // A real Claude Bash dialog (captured at 120x40), then the key the agent reads, in hex.
+    writeFileSync(join(dir, "dialog"), fixtureOutput("claude-bash"));
     writeFileSync(
       agent,
-      'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -rsn1 ch; printf "<%d>" "\'$ch"',
+      `stty raw -echo; cat "${join(dir, "dialog")}"; printf '\\033]0;dialog-drawn\\007'; ` +
+        `printf "<%s>" "$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"; sleep 5`,
     );
     chmodSync(agent, 0o755);
 
@@ -276,9 +280,10 @@ describe("deny path through the relay", () => {
       command: "bash",
       args: [agent],
       cwd: dir,
+      cols: 120,
+      rows: 40,
       socket: cli,
       sessionId: "sess_cli",
-      config: { safeCommands: [] },
       interceptTimeoutMs: 15000,
       onError: (m) => cliErrs.push(m),
     });
@@ -298,9 +303,12 @@ describe("deny path through the relay", () => {
     };
 
     // The intercept reaches the phone through the real relay; the phone
-    // denies through it, and the ESC keystroke lands in the pty (byte 27).
-    await waitUntil(() => received.some((e) => e.event === "INTERCEPT_REQUIRED"), 10000);
+    // denies through it, and the ESC keystroke lands in the pty (byte 1b).
+    const drawn = () => received.some((e) => String((e.payload as { chunk?: string }).chunk).includes("dialog-drawn"));
+    await waitUntil(() => drawn() && received.some((e) => e.event === "INTERCEPT_REQUIRED"), 10000);
     expect(received.some((e) => e.event === "INTERCEPT_REQUIRED")).toBe(true);
+    // The whole dialog is on the session's screen before the answer re-reads it.
+    await new Promise((r) => setTimeout(r, 200));
     await phone.send({
       event: "RESOLVE_INTERCEPT",
       meta: { session_id: "sess_cli" },
@@ -311,12 +319,12 @@ describe("deny path through the relay", () => {
         received.some(
           (e) =>
             e.event === "TERMINAL_DATA" &&
-            String((e.payload as { chunk?: string }).chunk).includes("<27>"),
+            String((e.payload as { chunk?: string }).chunk).includes("<1b>"),
         ),
       10000,
     );
     const escEcho = received.find(
-      (e) => e.event === "TERMINAL_DATA" && String((e.payload as { chunk?: string }).chunk).includes("<27>"),
+      (e) => e.event === "TERMINAL_DATA" && String((e.payload as { chunk?: string }).chunk).includes("<1b>"),
     );
     expect(escEcho).toBeDefined();
 
@@ -370,7 +378,6 @@ describe("catch-up through the real relay", () => {
       cwd: dir,
       socket: cli,
       sessionId: "sess_cli",
-      config: { safeCommands: [] },
     });
     session.start();
     // The agent emitted while nobody was watching; the frames are forwarded

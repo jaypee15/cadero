@@ -4,6 +4,9 @@ import xtermHeadless from "@xterm/headless";
 const { Terminal } = xtermHeadless;
 type HeadlessTerminal = InstanceType<typeof Terminal>;
 
+/** How often whenSettled looks again. */
+const SETTLE_POLL_MS = 10;
+
 /** Marks a cell without a 24-bit background; RGB values are 0..0xffffff, never negative. */
 const NO_RGB = -1;
 
@@ -112,6 +115,36 @@ export class ScreenModel {
   /** True while the agent is between DECSET 2026 and DECRST 2026, i.e. mid-frame. */
   inSyncUpdate(): boolean {
     return this.term.modes.synchronizedOutputMode;
+  }
+
+  /**
+   * Every delivered byte is parsed and the agent is not mid synchronized update: the screen is
+   * what the desk shows. False once disposed, and on any error, so callers fail closed.
+   */
+  settled(): boolean {
+    if (this.disposed) return false;
+    try {
+      return this.idle() && !this.inSyncUpdate();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolves true as soon as the screen is settled, false on timeout or dispose. Working agents
+   * repaint constantly, but parsing keeps up, so the screen is settled most of the time.
+   */
+  whenSettled(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve) => {
+      const check = () => {
+        if (this.disposed) return resolve(false);
+        if (this.settled()) return resolve(true);
+        if (Date.now() >= deadline) return resolve(false);
+        setTimeout(check, SETTLE_POLL_MS);
+      };
+      check();
+    });
   }
 
   dispose(): void {

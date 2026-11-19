@@ -1,6 +1,6 @@
 import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { AgentName } from "../src/intercept.js";
+import type { AgentName } from "../src/agents.js";
 import { ScreenModel } from "../src/daemon/screen.js";
 import { analyzeScreen, DIALOG_CAP, type ScreenDialog } from "../src/daemon/screenDialogs.js";
 import { FIXTURE_DIR, loadFixture, replay } from "./fixtures/replay.js";

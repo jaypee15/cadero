@@ -1,7 +1,9 @@
 import type { WireEvent } from "@cadero/protocol";
 import { createPtySession, type PtySession } from "./pty.js";
-import { findIntercept, type AgentName } from "./intercept.js";
+import type { AgentName } from "./agents.js";
+import { ApprovalWatcher } from "./daemon/approvals.js";
 import { sanitizePrompt } from "./daemon/promptText.js";
+import { ScreenModel } from "./daemon/screen.js";
 
 /** Spec §6: an intercept with no mobile response is denied after 15 minutes. */
 export const INTERCEPT_TIMEOUT_MS = 900000;
@@ -13,20 +15,21 @@ export const INTERCEPT_TIMEOUT_MS = 900000;
  */
 export const INTERCEPT_REEMIT_MS = 3000;
 
+/** How long a phone prompt waits for the screen to catch up with the agent's output. */
+const PROMPT_SETTLE_MS = 1000;
+
 export interface AgentSessionOptions {
   agent: AgentName;
   command: string;
   args?: string[];
   cwd: string;
-  /** Initial PTY dimensions (default: the invoking terminal's size). */
+  /** Initial PTY dimensions (default 80x24, until a phone sends its size). */
   cols?: number;
   rows?: number;
   socket: Pick<import("./socket.js").CaderoSocket, "send" | "close"> & {
     onEvent(handler: (event: WireEvent) => void): void;
   };
   sessionId: string;
-  config: { safeCommands: string[] };
-  autoApproveText?: string;
   interceptTimeoutMs?: number;
   interceptReEmitMs?: number;
   onError?: (message: string) => void;
@@ -38,130 +41,123 @@ export interface AgentSessionOptions {
   onEnd?: (code: number) => void;
 }
 
+/**
+ * The legacy single-session flow (`cadero start --session`). Approvals follow the same screen
+ * rules as the daemon: the PTY output is rendered on a ScreenModel sized like the PTY, the
+ * pending intercept is the permission dialog on that screen, and an answer is written only if
+ * the screen still shows it.
+ */
 export class AgentSession {
-  // A PTY chunk boundary can split a prompt line in half; prompts must be
-  // detected across chunks, so incoming output is accumulated here. The
-  // buffer never contains a "\n" (complete lines are forwarded promptly).
-  private static readonly MAX_HELD_LINE = 8192;
-  // Detection window: the last ~800 chars of streamed output. Multi-line
-  // dialogs (opencode's permission block) span several streamed lines, so
-  // detection needs context beyond a single line.
-  private static readonly MAX_WINDOW = 800;
   // Bounded scrollback kept for catch-up: when a phone joins (or rejoins
-  // after a reconnect gap), the daemon replays this window so the phone
+  // after a reconnect gap), the session replays this window so the phone
   // converges to the terminal's current state. Frames emitted while the
   // phone was gone are otherwise lost forever (the relay replays nothing).
   private static readonly SCROLLBACK_LIMIT = 8192;
   private readonly opts: AgentSessionOptions;
   private pty: PtySession | undefined;
-  private pending: { command: string; approveInput?: string } | undefined;
-  private buffer = "";
-  private lineBuffer = "";
-  private prevLine = "";
-  private recent = "";
+  private screen: ScreenModel | undefined;
+  private watcher: ApprovalWatcher | undefined;
+  /** The dialog on screen that the phone was told about (INTERCEPT_REQUIRED carries no id). */
+  private pending: { id: string; command: string } | undefined;
+  private exited = false;
   private timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   private reemitTimer: ReturnType<typeof setInterval> | undefined;
   private scrollback = "";
-  // Quiet-period flush for held partial lines (no newline yet).
-  private static readonly HELD_FLUSH_MS = 400;
-  private heldFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The last phone prompt in line: prompts are delivered one at a time, in arrival order. */
+  private promptQueue: Promise<void> = Promise.resolve();
 
   constructor(opts: AgentSessionOptions) {
     this.opts = opts;
   }
 
   start(): void {
+    const cols = this.opts.cols ?? 80;
+    const rows = this.opts.rows ?? 24;
     this.pty = createPtySession({
       command: this.opts.command,
       args: this.opts.args,
       cwd: this.opts.cwd,
-      cols: this.opts.cols,
-      rows: this.opts.rows,
+      cols,
+      rows,
+    });
+    const screen = new ScreenModel(cols, rows);
+    this.screen = screen;
+    this.watcher = new ApprovalWatcher({
+      agent: this.opts.agent,
+      screen: () => screen.snapshot(),
+      settled: () => screen.settled(),
+      write: (data) => this.pty?.write(data),
+      onPending: (approval) => this.raiseIntercept(approval.id, approval.command),
+      onCleared: (id) => this.clearIntercept(id),
     });
     this.pty.onData((chunk) => {
+      if (this.exited) return;
       // The operator at the terminal sees exactly what the phone sees.
       this.opts.onLocalOutput?.(chunk);
-      this.handleChunk(chunk);
+      this.sendTerminal(chunk);
+      // After forwarding: a detection bug must never drop output or throw out of node-pty.
+      this.feedScreen(screen, chunk);
     });
     this.pty.onExit((code) => void this.handleExit(code));
     this.opts.socket.onEvent((event) => this.handleRemote(event));
   }
 
   stop(): void {
+    this.watcher?.end();
     this.clearInterceptTimers();
-    if (this.heldFlushTimer) {
-      clearTimeout(this.heldFlushTimer);
-      this.heldFlushTimer = undefined;
-    }
+    this.pending = undefined;
     this.pty?.kill();
     this.pty = undefined;
   }
 
-  private handleChunk(chunk: string): void {
-    // Multi-line dialogs (opencode's permission block) span several lines,
-    // and complete lines stream out immediately — so detection runs on a
-    // rolling window of recent FORWARDED output plus the current line.
-    const unforwarded = this.lineBuffer + chunk;
-    const hit = findIntercept(this.opts.agent, this.recent + unforwarded);
-    if (hit) {
-      this.recent = "";
-      this.lineBuffer = "";
-      this.prevLine = "";
-      // Never auto-approve: screen-scraped command text cannot be trusted to
-      // equal what the agent will run, so every dialog goes to the phone.
-      this.pending = { command: hit.command, approveInput: hit.approveInput };
-      this.armInterceptTimers();
-      if (unforwarded.length > 0) this.sendTerminal(unforwarded);
-      this.trySend({
-        event: "INTERCEPT_REQUIRED",
-        meta: { session_id: this.opts.sessionId },
-        payload: {
-          agent: this.opts.agent,
-          reason: "EXECUTE_COMMAND",
-          command: hit.command,
-        },
-      });
-      return;
+  /**
+   * Renders a chunk, then analyses the screen once it is parsed (in output order). A frame that
+   * ends inside a synchronized update is skipped: the agent is mid-repaint. Never throws.
+   */
+  private feedScreen(screen: ScreenModel, chunk: string): void {
+    let parsed: Promise<void>;
+    try {
+      parsed = screen.write(chunk);
+    } catch {
+      return; // no intercept; the dialog is still on the operator's screen
     }
-    const nl = unforwarded.lastIndexOf("\n");
-    if (nl >= 0) {
-      const complete = unforwarded.slice(0, nl + 1);
-      this.sendTerminal(complete);
-      // The detection window accumulates only FORWARDED text; the held
-      // partial stays solely in lineBuffer so it is never double-counted.
-      this.recent = (this.recent + complete).slice(-AgentSession.MAX_WINDOW);
-      const head = complete.slice(0, -1);
-      const prevNl = head.lastIndexOf("\n");
-      this.prevLine = prevNl >= 0 ? head.slice(prevNl + 1) : head;
-      this.lineBuffer = unforwarded.slice(nl + 1);
-    } else if (unforwarded.length > AgentSession.MAX_HELD_LINE) {
-      // Pathological newline-free stream: flush the overflow so terminal
-      // output still streams, keep a bounded context window for detection.
-      const forwarded = unforwarded.slice(0, unforwarded.length - AgentSession.MAX_HELD_LINE);
-      this.sendTerminal(forwarded);
-      this.recent = (this.recent + forwarded).slice(-AgentSession.MAX_WINDOW);
-      this.lineBuffer = unforwarded.slice(unforwarded.length - AgentSession.MAX_HELD_LINE);
-    } else {
-      this.lineBuffer = unforwarded;
-    }
-    // A held partial line with no newline (TUI redraws, approval echoes like
-    // printf " approved:%s") would otherwise never reach the phone — the
-    // complete-line forwarding keeps it in lineBuffer indefinitely, and the
-    // phone lags one interaction behind. Flush it after a short quiet
-    // period; real output following later simply appends.
-    if (this.lineBuffer.length > 0) {
-      if (this.heldFlushTimer) clearTimeout(this.heldFlushTimer);
-      this.heldFlushTimer = setTimeout(() => {
-        this.heldFlushTimer = undefined;
-        const held = this.lineBuffer;
-        if (held.length === 0) return;
-        this.lineBuffer = "";
-        this.sendTerminal(held);
-      }, AgentSession.HELD_FLUSH_MS);
-    }
+    parsed.then(
+      () => {
+        if (this.exited) return;
+        try {
+          if (!screen.inSyncUpdate()) this.watcher?.frame();
+        } catch {
+          // no intercept is raised; the dialog is still on the operator's screen
+        }
+      },
+      () => undefined,
+    );
   }
 
-  private async handleRemote(event: WireEvent): Promise<void> {
+  /** A dialog appeared on screen, or the one on screen changed and supersedes the last. */
+  private raiseIntercept(id: string, command: string): void {
+    // Never auto-approve: every dialog goes to the phone.
+    this.pending = { id, command };
+    this.armInterceptTimers();
+    this.sendIntercept(command);
+  }
+
+  /** The dialog was answered, superseded, or left the screen (answered at the desk or by the agent). */
+  private clearIntercept(id: string): void {
+    if (this.pending?.id !== id) return;
+    this.pending = undefined;
+    this.clearInterceptTimers();
+  }
+
+  private sendIntercept(command: string): void {
+    this.trySend({
+      event: "INTERCEPT_REQUIRED",
+      meta: { session_id: this.opts.sessionId },
+      payload: { agent: this.opts.agent, reason: "EXECUTE_COMMAND", command: command.slice(0, 500) },
+    });
+  }
+
+  private handleRemote(event: WireEvent): void {
     if (event.event === "TERMINAL_CATCHUP_REQUEST") {
       // A phone joined or rejoined after a gap: replay the bounded scrollback
       // so its view converges to the terminal's current state. The phone
@@ -177,20 +173,13 @@ export class AgentSession {
     }
     if (event.event === "RESOLVE_INTERCEPT") {
       if (!this.pending) return; // stray resolution: nothing to resolve
-      this.clearInterceptTimers();
-      const pending = this.pending;
-      this.pending = undefined;
-      if (event.payload.decision === "APPROVE") {
-        // Only the detected dialog's own keys: a phone-supplied input_payload
-        // would be arbitrary keystrokes into the agent.
-        await this.writeApproval(pending.approveInput ?? "y\r");
-      } else {
-        this.pty?.write("\u001b");
-      }
-      const flushed = this.buffer;
-      this.buffer = "";
-      if (flushed.length > 0) {
-        this.sendTerminal(flushed);
+      // The watcher writes only the dialog's own keys (a phone-supplied input_payload would be
+      // arbitrary keystrokes), and only if the settled screen still shows that dialog, complete
+      // for APPROVE. A refused answer leaves the intercept pending and re-emitted.
+      try {
+        this.watcher?.answer(this.pending.id, event.payload.decision);
+      } catch {
+        // an analysis failure refuses the answer: nothing is written
       }
       return;
     }
@@ -200,42 +189,51 @@ export class AgentSession {
       // these is also the reliable "a phone joined" signal.
       this.opts.onPhoneJoined?.();
       this.pty?.resize(event.payload.cols, event.payload.rows);
+      // The screen renders the agent's output exactly as a terminal of the PTY's size would.
+      try {
+        if (!this.exited) this.screen?.resize(event.payload.cols, event.payload.rows);
+      } catch {
+        // the next frame is analysed at the old size
+      }
       return;
     }
     if (event.event === "EXECUTE_AGENT_PROMPT") {
-      // A prompt typed into an open dialog would answer it.
-      if (this.pending) return;
       // Prompt text, never keystrokes (newlines, Esc, Ctrl-C are dropped).
-      this.pty?.write(`${sanitizePrompt(event.payload.prompt)}\r`);
+      const text = sanitizePrompt(event.payload.prompt);
+      this.promptQueue = this.promptQueue.then(() => this.deliverPrompt(text));
     }
   }
 
-  private async writeApproval(input: string): Promise<void> {
-    // Multi-keystroke approvals (e.g. "arrow-down|Enter" for selection
-    // dialogs) are written with a gap: TUIs discard input that arrives in
-    // the same buffer as the keystroke they redraw after.
-    const parts = input.split("|");
-    for (const [index, part] of parts.entries()) {
-      this.pty?.write(part);
-      if (index < parts.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
+  /**
+   * Writes a phone prompt only onto a screen that shows everything the agent printed, and only if
+   * no dialog is there: its first character could answer one (Claude "1", Codex "y"). Delivered
+   * but unparsed output may be a dialog the operator already sees, so the prompt first waits for
+   * the screen to settle; a prompt that cannot be delivered safely is dropped. Never rejects.
+   */
+  private async deliverPrompt(text: string): Promise<void> {
+    try {
+      const screen = this.screen;
+      if (!screen || !(await screen.whenSettled(PROMPT_SETTLE_MS))) return;
+      // Re-checked in the same turn as the write: nothing can arrive in between.
+      if (this.exited || !screen.settled() || this.pending) return;
+      // The screen is the primary gate: a dialog can be drawn with no intercept pending (answered
+      // but not yet repainted). An analysis failure counts as a dialog.
+      if (this.watcher?.dialogOnScreen() ?? true) return;
+      this.pty?.write(`${text}\r`);
+    } catch {
+      // A closed PTY or a failed analysis: the prompt is dropped.
     }
   }
 
   private async handleExit(code: number): Promise<void> {
-    const tail = this.lineBuffer;
-    this.lineBuffer = "";
-    if (tail.length > 0) await this.sendNow({ event: "TERMINAL_DATA", meta: { session_id: this.opts.sessionId }, payload: { chunk: tail } });
-    if (this.pending) {
-      this.clearInterceptTimers();
-      const flushed = this.buffer;
-      this.buffer = "";
-      this.pending = undefined;
-      if (flushed.length > 0) {
-        await this.sendNow({ event: "TERMINAL_DATA", meta: { session_id: this.opts.sessionId }, payload: { chunk: flushed } });
-      }
-    }
+    if (this.exited) return;
+    this.exited = true;
+    // Nothing on the agent's screen can be answered any more.
+    this.watcher?.end();
+    this.clearInterceptTimers();
+    this.pending = undefined;
+    // Settles writes still being parsed; their frame handlers see `exited` and do nothing.
+    this.screen?.dispose();
     await this.sendNow({ event: "TERMINAL_DATA", meta: { session_id: this.opts.sessionId }, payload: { chunk: `\n[session exited with code ${code}]\n` } });
     // Tell the phone the session is over (it reacts with a closed screen and
     // stops reconnecting). The sends are awaited BEFORE the close: socket
@@ -253,6 +251,7 @@ export class AgentSession {
   }
 
   private armInterceptTimers(): void {
+    this.clearInterceptTimers();
     // Denial deadline (spec §6)…
     const ms = this.opts.interceptTimeoutMs ?? INTERCEPT_TIMEOUT_MS;
     this.timeoutTimer = setTimeout(() => {
@@ -283,15 +282,7 @@ export class AgentSession {
         this.clearReEmitTimer();
         return;
       }
-      this.trySend({
-        event: "INTERCEPT_REQUIRED",
-        meta: { session_id: this.opts.sessionId },
-        payload: {
-          agent: this.opts.agent,
-          reason: "EXECUTE_COMMAND",
-          command: this.pending.command,
-        },
-      });
+      this.sendIntercept(this.pending.command);
     }, reemit);
   }
 

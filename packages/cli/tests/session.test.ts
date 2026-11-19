@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { WireEvent } from "@cadero/protocol";
-import { AgentSession } from "../src/session.js";
+import { AgentSession, type AgentSessionOptions } from "../src/session.js";
+import { ScreenModel } from "../src/daemon/screen.js";
+import { fixtureOutput } from "./fixtures/replay.js";
 
 let dir: string | undefined;
 afterEach(() => {
@@ -96,107 +98,10 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await socket.all(1);
     expect(socket.sent[0].event).toBe("TERMINAL_DATA");
-    session.stop();
-  });
-
-  it("still raises INTERCEPT_REQUIRED for a safe-listed command (no auto-approval)", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(
-      dir,
-      // Screen-scraped text is never trusted enough to auto-approve.
-      'printf "Bash command\\n\\n  npm test\\n  Run the tests\\n\\nDo you want to proceed?\\n❯ 1. Yes\\n  2. No\\n"; read -n 1; printf " done"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: ["npm test"] },
-    });
-    session.start();
-    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
-    expect(socket.joined()).not.toContain(" done");
-    session.stop();
-  });
-
-  it("raises INTERCEPT_REQUIRED for unsafe commands and resumes on APPROVE", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist && npm run build\\nDo you want to proceed? [y/N]"; read -n 1; printf " continued"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-    });
-    session.start();
-    await socket.until(
-      (sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"),
-    );
-    const intercept = socket.sent.find((e) => e.event === "INTERCEPT_REQUIRED");
-    expect((intercept!.payload as { command: string }).command).toBe(
-      "rm -rf ./dist && npm run build",
-    );
-
-    // Mobile approves; the y keystroke resumes the agent.
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: null },
-    } as WireEvent);
-    await socket.until((sent) => socket.joined().includes(" continued"));
-    const resumed = socket.joined();
-    expect(resumed).toContain(" continued");
-    session.stop();
-  });
-
-  it("detects a prompt line split across pty chunks", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist\\nDo you want to "; sleep 0.2; printf "proceed? [y/N]"; read -n 1; printf " resumed"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-    });
-    session.start();
-    // The command line streams out before the prompt finishes arriving.
-    await socket.until(() => socket.joined().includes("rm -rf ./dist\r\n"));
-    await socket.until(
-      (sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"),
-    );
-    const intercept = socket.sent.find((e) => e.event === "INTERCEPT_REQUIRED");
-    expect((intercept!.payload as { command: string }).command).toBe(
-      "rm -rf ./dist",
-    );
-
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: null },
-    } as WireEvent);
-    await socket.until((sent) => socket.joined().includes(" resumed"));
     session.stop();
   });
 
@@ -211,7 +116,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await new Promise((r) => setTimeout(r, 300));
@@ -228,31 +132,6 @@ describe("AgentSession", () => {
     session.stop();
   });
 
-  it("approves with the detected dialog's keys, never the phone-supplied input_payload", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(dir, 'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -r -n 1 k; printf " key=[%s]" "$k"');
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-    });
-    session.start();
-    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: "n\r" },
-    } as WireEvent);
-    await socket.until(() => socket.joined().includes(" key=["));
-    expect(socket.joined()).toContain(" key=[y]");
-    session.stop();
-  });
-
   it("writes phone prompts as text only: newlines and control bytes never act as keystrokes", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
     const agent = stubAgent(dir, 'read -r line; printf "prompted:[%s]" "$line"');
@@ -264,7 +143,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await new Promise((r) => setTimeout(r, 300));
@@ -275,31 +153,6 @@ describe("AgentSession", () => {
     } as WireEvent);
     await socket.until(() => socket.joined().includes("prompted:["));
     expect(socket.joined()).toContain("prompted:[first secondthird]");
-    session.stop();
-  });
-
-  it("refuses a phone prompt while an intercept is pending", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(dir, 'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -r -n 1 k; printf " key=[%s]" "$k"');
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-    });
-    session.start();
-    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
-    socket.handler!({
-      event: "EXECUTE_AGENT_PROMPT",
-      meta: { session_id: "sess_1" },
-      payload: { prompt: "yes" },
-    } as WireEvent);
-    await new Promise((r) => setTimeout(r, 400));
-    expect(socket.joined()).not.toContain(" key=[");
     session.stop();
   });
 
@@ -315,7 +168,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
       onError: (message) => errors.push(message),
     });
     session.start();
@@ -330,7 +182,7 @@ describe("AgentSession", () => {
 
   it("ignores RESOLVE_INTERCEPT when no intercept is pending", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(dir, 'read -n 1; printf "APPROVED-MARKER"');
+    const agent = stubAgent(dir, 'stty raw -echo; dd bs=1 count=1 2>/dev/null | od -An -tx1; printf "APPROVED-MARKER"');
     const socket = new FakeSocket();
     const session = new AgentSession({
       agent: "claude",
@@ -339,7 +191,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await new Promise((r) => setTimeout(r, 300));
@@ -356,73 +207,6 @@ describe("AgentSession", () => {
     session.stop();
   });
 
-  it("denies and tears down when the intercept times out", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; sleep 5; printf " never"',
-    );
-    const socket = new FakeSocket();
-    (socket as { close?: () => void }).close = vi.fn();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-      interceptTimeoutMs: 150,
-    });
-    session.start();
-    await socket.all(1); // INTERCEPT_REQUIRED emitted
-    const intercept = socket.sent.find((e) => e.event === "INTERCEPT_REQUIRED");
-    expect(intercept).toBeDefined();
-    // within 2s the timeout fires: notice frame, escape written, socket closed
-    await socket.until((sent) =>
-      sent.some((e) => (e.payload as { chunk?: string }).chunk?.includes("timed out")),
-    );
-    const notice = socket.sent.find(
-      (e) =>
-        e.event === "TERMINAL_DATA" &&
-        (e.payload as { chunk?: string }).chunk?.includes("timed out"),
-    );
-    expect(notice).toBeDefined();
-    expect(notice!.event).toBe("TERMINAL_DATA");
-    expect((notice!.payload as { chunk: string }).chunk).toContain("intercept timed out");
-    expect((socket as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
-    session.stop();
-  }, 10000);
-
-  it("does not time out an intercept that is resolved in time", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadero-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -n 1; printf " continued"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-      interceptTimeoutMs: 5000,
-    });
-    session.start();
-    await socket.all(1);
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: null },
-    } as WireEvent);
-    await socket.all(3);
-    expect(socket.sent.some((e) => (e.payload as { chunk?: string }).chunk?.includes("timed out"))).toBe(false);
-    session.stop();
-  }, 10000);
-
   it("mirrors agent output to the local operator", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadence-sess-"));
     const agent = stubAgent(dir, 'printf "operator-marker"');
@@ -435,7 +219,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
       onLocalOutput: (chunk) => local.push(chunk),
     });
     session.start();
@@ -456,7 +239,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
       onEnd: (code) => ended.push(code),
     });
     session.start();
@@ -480,7 +262,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
       interceptReEmitMs: 50,
       onPhoneJoined: () => {
         phoneJoined += 1;
@@ -498,99 +279,6 @@ describe("AgentSession", () => {
     session.stop();
   }, 10000);
 
-  it("sends the trust dialog to the phone and writes Enter on approve", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadence-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "Quick safety check: Is this a project you created or one you trust?"; read -r -n 3 k; printf "key<%s>" "$k"; printf " trusted"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-    });
-    session.start();
-    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
-    const intercept = socket.sent.find((e) => e.event === "INTERCEPT_REQUIRED");
-    // Fixture has no preceding workspace line, so the command falls back to
-    // the matched dialog text itself.
-    expect((intercept!.payload as { command: string }).command).toContain("trust");
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: null },
-    } as WireEvent);
-    await socket.until((sent) => socket.joined().includes(" trusted"));
-    // The trust dialog is a selection list: approval is the arrow-down
-    // sequence (ESC [ B) that selects "Yes, I trust this folder" — never the
-    // "y" keystroke used for text prompts.
-    expect(socket.joined()).toContain("key<\u001b[B>");
-    expect(socket.joined()).not.toContain("key<y>");
-    session.stop();
-  }, 10000);
-
-  it("re-emits INTERCEPT_REQUIRED while pending so a late-joining phone sees it", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadence-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; sleep 5; printf " never"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-      interceptTimeoutMs: 10000,
-      interceptReEmitMs: 50,
-    });
-    session.start();
-    await socket.until(
-      (sent) => sent.filter((e) => e.event === "INTERCEPT_REQUIRED").length >= 2,
-      3000,
-    );
-    session.stop();
-  }, 10000);
-
-  it("stops re-emitting once the intercept is resolved", async () => {
-    dir = mkdtempSync(join(tmpdir(), "cadence-sess-"));
-    const agent = stubAgent(
-      dir,
-      'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; read -r -n 1 k; printf " resolved"',
-    );
-    const socket = new FakeSocket();
-    const session = new AgentSession({
-      agent: "claude",
-      command: "bash",
-      args: [agent],
-      cwd: dir,
-      socket: socket as never,
-      sessionId: "sess_1",
-      config: { safeCommands: [] },
-      interceptReEmitMs: 50,
-    });
-    session.start();
-    await socket.until((sent) => sent.some((e) => e.event === "INTERCEPT_REQUIRED"));
-    socket.handler!({
-      event: "RESOLVE_INTERCEPT",
-      meta: { session_id: "sess_1" },
-      payload: { decision: "APPROVE", input_payload: null },
-    } as WireEvent);
-    await socket.until((sent) => socket.joined().includes(" resolved"));
-    const count = socket.sent.filter((e) => e.event === "INTERCEPT_REQUIRED").length;
-    await new Promise((r) => setTimeout(r, 300));
-    expect(socket.sent.filter((e) => e.event === "INTERCEPT_REQUIRED").length).toBe(count);
-    session.stop();
-  }, 10000);
-
   it("replays recent scrollback on TERMINAL_CATCHUP_REQUEST", async () => {
     dir = mkdtempSync(join(tmpdir(), "cadence-sess-"));
     const agent = stubAgent(dir, 'printf "line-one\\nline-two\\nline-three\\n"');
@@ -602,7 +290,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await socket.until((sent) => sent.some((e) => e.event === "TERMINAL_DATA"));
@@ -643,7 +330,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     // No newline is ever emitted and the agent keeps running; the partial
@@ -674,7 +360,6 @@ describe("AgentSession", () => {
       cwd: dir,
       socket: socket as never,
       sessionId: "sess_1",
-      config: { safeCommands: [] },
     });
     session.start();
     await socket.until(
@@ -700,4 +385,262 @@ describe("AgentSession", () => {
     expect(oversized).toHaveLength(0);
     session.stop();
   }, 15000);
+});
+
+let dialogDir: string;
+beforeAll(() => {
+  dialogDir = mkdtempSync(join(tmpdir(), "cadero-sess-dialogs-"));
+  writeFileSync(join(dialogDir, "claude-write"), fixtureOutput("claude-write"));
+  writeFileSync(join(dialogDir, "claude-bash"), fixtureOutput("claude-bash"));
+  // Inputs: 0 prompt, 1 Enter, 2 Left (wraps to Reject), 3 Left: the dialog with Reject highlighted.
+  writeFileSync(join(dialogDir, "opencode-reject"), fixtureOutput("opencode-bash-leftwrap", 3));
+});
+afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
+
+/** An invisible title change after the capture: every byte of the dialog has been delivered. */
+const READY = "\u001b]0;fixture-done\u0007";
+
+/**
+ * A fake agent that prints a real capture of its permission dialog (at 120x40), reads one key in
+ * raw mode, then resets the screen as the real agent removes its dialog once answered.
+ */
+function fakeAgent(dialog: string): string {
+  return (
+    `stty raw -echo; cat "${join(dialogDir, dialog)}"; printf '\\033]0;fixture-done\\007'; ` +
+    `k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"; printf '\\033ckey=[%s]\\r\\n' "$k"; sleep 5`
+  );
+}
+
+/** The session's internals a test may look at or break. */
+interface Internals {
+  screen: ScreenModel;
+}
+
+function internals(session: AgentSession): Internals {
+  return session as unknown as Internals;
+}
+
+function dialogSession(
+  agent: AgentSessionOptions["agent"],
+  script: string,
+  socket: FakeSocket,
+  extra: Partial<AgentSessionOptions> = {},
+): AgentSession {
+  return new AgentSession({
+    agent,
+    command: "/bin/bash",
+    args: ["-c", script],
+    cwd: process.cwd(),
+    cols: 120,
+    rows: 40,
+    socket: socket as never,
+    sessionId: "sess_1",
+    ...extra,
+  });
+}
+
+function intercepts(socket: FakeSocket): Array<{ agent: string; reason: string; command: string }> {
+  return socket.sent
+    .filter((e) => e.event === "INTERCEPT_REQUIRED")
+    .map((e) => e.payload as { agent: string; reason: string; command: string });
+}
+
+function resolve(socket: FakeSocket, decision: "APPROVE" | "DENY", input_payload: string | null = null): void {
+  socket.handler!({
+    event: "RESOLVE_INTERCEPT",
+    meta: { session_id: "sess_1" },
+    payload: { decision, input_payload },
+  } as WireEvent);
+}
+
+function prompt(socket: FakeSocket, text: string): void {
+  socket.handler!({ event: "EXECUTE_AGENT_PROMPT", meta: { session_id: "sess_1" }, payload: { prompt: text } } as WireEvent);
+}
+
+/** The whole capture is delivered and parsed, and the phone was told: an answer now sees the dialog the desk shows. */
+async function dialogReady(session: AgentSession, socket: FakeSocket): Promise<void> {
+  await socket.until(() => socket.joined().includes(READY) && internals(session).screen.settled() && intercepts(socket).length > 0);
+}
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("AgentSession approvals from the rendered screen", () => {
+  it("claude-write: raises INTERCEPT_REQUIRED with the dialog's headline; APPROVE writes its key, never input_payload", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-write"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    expect(intercepts(socket).at(-1)).toEqual({ agent: "claude", reason: "EXECUTE_COMMAND", command: "Create a.txt" });
+    resolve(socket, "APPROVE", "n\r");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[31]");
+    session.stop();
+  }, 10000);
+
+  it("claude-bash: DENY writes Esc", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    expect(intercepts(socket).at(-1)?.command).toBe("touch spike.txt");
+    resolve(socket, "DENY");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[1b]");
+    session.stop();
+  }, 10000);
+
+  it("opencode with Reject highlighted: APPROVE writes nothing; DENY still writes Esc", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("opencode", fakeAgent("opencode-reject"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    expect(intercepts(socket).at(-1)).toMatchObject({ agent: "opencode", command: "touch spike.txt" });
+    resolve(socket, "APPROVE");
+    await pause(300);
+    expect(socket.joined()).not.toContain("key=[");
+    resolve(socket, "DENY");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[1b]");
+    session.stop();
+  }, 10000);
+
+  it("ignores APPROVE while delivered output is not yet on the screen; the dialog stays answerable", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    const screen = internals(session).screen;
+    const idle = screen.idle.bind(screen);
+    screen.idle = () => false;
+    resolve(socket, "APPROVE");
+    await pause(300);
+    expect(socket.joined()).not.toContain("key=[");
+    screen.idle = idle;
+    resolve(socket, "APPROVE");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[31]");
+    session.stop();
+  }, 10000);
+
+  it("ignores APPROVE when the screen no longer shows the dialog the phone was sent", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    const blank = new ScreenModel(120, 40);
+    internals(session).screen.snapshot = () => blank.snapshot();
+    resolve(socket, "APPROVE");
+    await pause(300);
+    expect(socket.joined()).not.toContain("key=[");
+    blank.dispose();
+    session.stop();
+  }, 10000);
+
+  it("a hand-written prompt is not an agent dialog", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", 'printf "rm -rf ./dist\\nDo you want to proceed? [y/N]"; sleep 5', socket);
+    session.start();
+    await socket.until(() => socket.joined().includes("[y/N]"));
+    await pause(300);
+    expect(intercepts(socket)).toEqual([]);
+    session.stop();
+  }, 10000);
+
+  it("stops re-emitting and lets the timeout lapse once the dialog leaves the screen", async () => {
+    const socket = new FakeSocket();
+    (socket as { close?: () => void }).close = vi.fn();
+    const session = dialogSession(
+      "claude",
+      `cat "${join(dialogDir, "claude-bash")}"; sleep 0.5; printf '\\033cagent-moved-on\\r\\n'; sleep 5`,
+      socket,
+      { interceptReEmitMs: 50, interceptTimeoutMs: 1200 },
+    );
+    session.start();
+    await socket.until(() => intercepts(socket).length >= 2);
+    await socket.until(() => socket.joined().includes("agent-moved-on"));
+    await pause(100);
+    const count = intercepts(socket).length;
+    await pause(1500);
+    expect(intercepts(socket).length).toBe(count);
+    expect(socket.joined()).not.toContain("timed out");
+    session.stop();
+  }, 10000);
+
+  it("denies and tears down when the intercept times out", async () => {
+    const socket = new FakeSocket();
+    (socket as { close?: () => void }).close = vi.fn();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket, { interceptTimeoutMs: 400 });
+    session.start();
+    await socket.until(() => socket.joined().includes("intercept timed out"));
+    expect(intercepts(socket).length).toBeGreaterThan(0);
+    const notice = socket.sent.find((e) => (e.payload as { chunk?: string }).chunk?.includes("timed out"));
+    expect(notice!.event).toBe("TERMINAL_DATA");
+    expect((socket as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+    session.stop();
+  }, 10000);
+
+  it("does not time out an intercept that is resolved in time", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket, { interceptTimeoutMs: 1000 });
+    session.start();
+    await dialogReady(session, socket);
+    resolve(socket, "APPROVE");
+    await socket.until(() => socket.joined().includes("key=[31]"));
+    await pause(1300);
+    expect(socket.joined()).not.toContain("timed out");
+    session.stop();
+  }, 10000);
+
+  it("re-emits INTERCEPT_REQUIRED while pending so a late-joining phone sees it, and stops once resolved", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket, { interceptReEmitMs: 50 });
+    session.start();
+    await dialogReady(session, socket);
+    const first = intercepts(socket).length;
+    await socket.until(() => intercepts(socket).length >= first + 2);
+    expect(intercepts(socket).slice(first).every((p) => p.command === "touch spike.txt")).toBe(true);
+    resolve(socket, "APPROVE");
+    await socket.until(() => socket.joined().includes("key=[31]"));
+    const count = intercepts(socket).length;
+    await pause(300);
+    expect(intercepts(socket).length).toBe(count);
+    session.stop();
+  }, 10000);
+});
+
+describe("AgentSession phone prompts", () => {
+  it("refuses a phone prompt while a dialog is on screen", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("claude-bash"), socket);
+    session.start();
+    await dialogReady(session, socket);
+    prompt(socket, "yes");
+    await pause(400);
+    expect(socket.joined()).not.toContain("key=[");
+    session.stop();
+  }, 10000);
+
+  it("drops a phone prompt when the screen does not settle", async () => {
+    const socket = new FakeSocket();
+    // The agent opens a synchronized update and never closes it: the screen is mid-frame.
+    const session = dialogSession("claude", `printf '\\033[?2026hrepainting'; read -r line; printf 'prompted:[%s]' "$line"; sleep 5`, socket);
+    session.start();
+    await socket.until(() => socket.joined().includes("repainting"));
+    prompt(socket, "hello");
+    await pause(1500);
+    expect(socket.joined()).not.toContain("prompted:");
+    session.stop();
+  }, 10000);
+
+  it("delivers phone prompts one at a time, in arrival order", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", `read -r a; read -r b; printf 'got:[%s][%s]' "$a" "$b"; sleep 5`, socket);
+    session.start();
+    await pause(300);
+    prompt(socket, "first");
+    prompt(socket, "second");
+    await socket.until(() => socket.joined().includes("got:["));
+    expect(socket.joined()).toContain("got:[first][second]");
+    session.stop();
+  }, 10000);
 });

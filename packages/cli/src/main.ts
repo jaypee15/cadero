@@ -11,8 +11,7 @@ import { createPhoneAccess } from "./daemon/phoneAccess.js";
 import { createMachine, defaultMachineLabel, loadMachine, machinePairingPayload, saveMachine } from "./machine.js";
 import { CaderoSocket } from "./socket.js";
 import { AgentSession, INTERCEPT_TIMEOUT_MS } from "./session.js";
-import { loadConfig } from "./config.js";
-import type { AgentName } from "./intercept.js";
+import type { AgentName } from "./agents.js";
 import { DaemonConnection, ensureDaemon, spawnDetachedDaemon } from "./daemon/client.js";
 import { daemonPaths } from "./daemon/paths.js";
 import { DaemonAlreadyRunningError, DaemonServer } from "./daemon/server.js";
@@ -404,8 +403,6 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
     });
     await socket.connect();
 
-    const config = await loadConfig(cwd);
-
     // Hold the local mirror until the phone joins (its first resize frame) or
     // a grace period elapses — otherwise the agent's full-screen TUI floods
     // the terminal and destroys the QR the operator still needs to scan.
@@ -440,7 +437,6 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       cwd,
       socket,
       sessionId,
-      config,
       interceptTimeoutMs,
       onError: (message) => err(message),
       onLocalOutput: (raw) => {

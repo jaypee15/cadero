@@ -1,4 +1,4 @@
-import type { AgentName } from "../intercept.js";
+import type { AgentName } from "../agents.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
 import { ScreenModel } from "./screen.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
@@ -37,7 +37,6 @@ export class HostedSession {
   /** Enough for a reattach to show context; full TUIs redraw anyway. */
   static readonly SCROLLBACK_LIMIT = 65536;
   private static readonly REDRAW_NUDGE_MS = 50;
-  private static readonly SETTLE_POLL_MS = 10;
   readonly id: string;
   readonly agent: AgentName;
   readonly cwd: string;
@@ -88,7 +87,7 @@ export class HostedSession {
     this.watcher = new ApprovalWatcher({
       agent: this.agent,
       screen: () => screen.snapshot(),
-      settled: () => screen.idle() && !screen.inSyncUpdate(),
+      settled: () => screen.settled(),
       write: (data) => this.pty?.write(data),
       onPending: (approval) => this.emitApproval({ type: "pending", approval }),
       onCleared: (id, outcome) => this.emitApproval({ type: "cleared", id, outcome }),
@@ -247,28 +246,13 @@ export class HostedSession {
    */
   get settled(): boolean {
     if (this.exited || !this.screen) return false;
-    try {
-      return this.screen.idle() && !this.screen.inSyncUpdate();
-    } catch {
-      return false;
-    }
+    return this.screen.settled();
   }
 
-  /**
-   * Resolves true as soon as the screen is settled, false on timeout or exit. Working agents
-   * repaint constantly, but parsing keeps up, so the screen is settled most of the time.
-   */
+  /** Resolves true as soon as the screen is settled, false on timeout or exit (which disposes the screen). */
   whenSettled(timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    return new Promise((resolve) => {
-      const check = () => {
-        if (this.exited) return resolve(false);
-        if (this.settled) return resolve(true);
-        if (Date.now() >= deadline) return resolve(false);
-        setTimeout(check, HostedSession.SETTLE_POLL_MS);
-      };
-      check();
-    });
+    if (this.exited || !this.screen) return Promise.resolve(false);
+    return this.screen.whenSettled(timeoutMs);
   }
 
   /**

@@ -4,7 +4,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { DaemonConnection } from "./daemon/client.js";
 import { DAEMON_PROTOCOL, type DaemonMessage, type SessionInfo } from "./daemon/ipc.js";
 import type { DaemonPaths } from "./daemon/paths.js";
-import type { AgentName } from "./intercept.js";
+import type { AgentName } from "./agents.js";
 import { resolveRealBinary } from "./resolveBinary.js";
 import { CADERO_VERSION } from "./version.js";
 

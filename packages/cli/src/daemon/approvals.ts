@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { AgentName } from "../intercept.js";
+import type { AgentName } from "../agents.js";
 import type { ScreenSnapshot } from "./screen.js";
 import { analyzeScreen, type ScreenDialog } from "./screenDialogs.js";
 
