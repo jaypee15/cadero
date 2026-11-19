@@ -181,3 +181,36 @@ function machineWithPending(pending_approval: unknown) {
     },
   };
 }
+
+describe("legacy intercept approval ids", () => {
+  const meta = { session_id: "s" };
+  const intercept = (extra: Record<string, unknown>) => ({
+    event: "INTERCEPT_REQUIRED",
+    meta,
+    payload: { agent: "claude", reason: "EXECUTE_COMMAND", command: "touch x", ...extra },
+  });
+  const resolve = (extra: Record<string, unknown>) => ({
+    event: "RESOLVE_INTERCEPT",
+    meta,
+    payload: { decision: "APPROVE", input_payload: null, ...extra },
+  });
+
+  it("carries approval_id and complete on INTERCEPT_REQUIRED and approval_id on RESOLVE_INTERCEPT", () => {
+    const req = WireEventSchema.parse(intercept({ approval_id: "a_1", complete: false }));
+    expect(req.payload).toMatchObject({ approval_id: "a_1", complete: false });
+    const res = WireEventSchema.parse(resolve({ approval_id: "a_1" }));
+    expect(res.payload).toMatchObject({ approval_id: "a_1" });
+  });
+
+  it("still parses frames from older peers that omit them", () => {
+    expect(WireEventSchema.safeParse(intercept({})).success).toBe(true);
+    expect(WireEventSchema.safeParse(resolve({})).success).toBe(true);
+  });
+
+  it("bounds approval_id and types complete", () => {
+    expect(WireEventSchema.safeParse(intercept({ approval_id: "a".repeat(65) })).success).toBe(false);
+    expect(WireEventSchema.safeParse(intercept({ approval_id: "" })).success).toBe(false);
+    expect(WireEventSchema.safeParse(intercept({ complete: "yes" })).success).toBe(false);
+    expect(WireEventSchema.safeParse(resolve({ approval_id: "a".repeat(65) })).success).toBe(false);
+  });
+});

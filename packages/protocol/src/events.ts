@@ -22,6 +22,10 @@ export const InterceptRequiredSchema = z.object({
     agent: z.enum(["claude", "opencode", "codex"]),
     reason: z.string().min(1),
     command: z.string(),
+    // Optional so older peers still parse. The id names the dialog this card shows; an answer
+    // echoing it can never land on a dialog that replaced it. complete=false: Deny only.
+    approval_id: approvalId.optional(),
+    complete: z.boolean().optional(),
   }),
 });
 
@@ -31,6 +35,8 @@ export const ResolveInterceptSchema = z.object({
   payload: z.object({
     decision: z.enum(["APPROVE", "DENY"]),
     input_payload: z.string().nullable(),
+    /** The INTERCEPT_REQUIRED this answers. Absent from older phones. */
+    approval_id: approvalId.optional(),
   }),
 });
 
