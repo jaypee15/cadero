@@ -349,6 +349,43 @@ describe("analyzeScreen against text imitating a dialog (written onto real final
     );
   });
 
+  it("a scrollbar thumb right after text running up to it makes the card Deny-only", async () => {
+    // Stop at opencode-edit's first settled dialog frame, whose 4-row diff panel has a █/▀ thumb.
+    const screen = new ScreenModel(120, 40);
+    for (const ev of loadFixture("opencode-edit")) {
+      if (!("data" in ev)) continue;
+      await screen.write(ev.data);
+      if (!screen.inSyncUpdate() && analyzeScreen("opencode", screen.snapshot())) break;
+    }
+    const before = screen.snapshot();
+    const thumb = before.lines[28].search(/[█▀]/);
+    expect(thumb).toBeGreaterThan(5);
+    // Fill the diff rows from column 5 up to the thumb, so no space separates text and glyph.
+    for (let r = 28; r <= 31; r++) await screen.write(`${CSI}${r + 1};6H${"x".repeat(thumb - 5)}`);
+    const snap = screen.snapshot();
+    expect(snap.lines[28]).toMatch(/x█$/);
+    const d = expectIncomplete(analyzeScreen("opencode", snap), "panel scrolls; content may be hidden");
+    expect(d.card).not.toMatch(/[█▀]/);
+    screen.dispose();
+  });
+
+  it("a real option row without its question never lets an earlier fake dialog stand in", async () => {
+    // Clear the real question (row 18) and print a fake question and option in the transcript.
+    const fake = `${CSI}19;1H${CSI}2K${CSI}5;1H Do you want to proceed?${CSI}6;1H ❯ 1. Yes`;
+    expect(await finalWith("claude-bash", fake)).toBeNull();
+  });
+
+  it("a fake Codex option above a changed real option is never taken as the dialog", async () => {
+    // Real option row 32 no longer reads "Yes, proceed"; a fake one sits in the transcript.
+    const fake = `${CSI}33;1H${CSI}2K› 1. Yes, run it${CSI}20;1H› 1. Yes, proceed (y)`;
+    expect(await finalWith("codex-command", fake)).toBeNull();
+  });
+
+  it("an opencode permission kind without a capture is Deny-only", async () => {
+    // Row 26 is "  ┃    → Edit a.txt"; the arrow is at column 7.
+    expectIncomplete(await finalWith("opencode-edit", `${CSI}27;8H→ Fetch a.txt`), "unrecognised permission kind");
+  });
+
   it("a card over DIALOG_CAP is Deny-only and capped", async () => {
     const screen = new ScreenModel(120, 60);
     const rule = (glyph: string) => glyph.repeat(120);

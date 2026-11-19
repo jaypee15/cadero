@@ -32,6 +32,7 @@ const REASON = {
   options: "more than one approve option on screen",
   selectionMoved: "selection moved",
   notAllowOnce: "selection not on Allow once",
+  unknownKind: "unrecognised permission kind",
   highlightUnreadable: "highlight not readable",
   unknownWidth: "option row has characters of unknown width",
   scrolls: "panel scrolls; content may be hidden",
@@ -42,8 +43,11 @@ const REASON = {
 const START_NOT_VISIBLE = "… [start of the dialog not visible — check your desk or the Terminal tab]";
 const CUT = "… [start of the dialog cut — check your desk or the Terminal tab]";
 
-/** A scrollbar is drawn as a run of block glyphs at the right end of a panel row. */
-const SCROLLBAR_TAIL = /(^|\s)[█▀▄▐▌]+$/;
+/**
+ * A scrollbar is drawn as block glyphs in a panel's right column. The thumb can sit right after
+ * text that runs up to it, so any block glyph ending a row counts, whatever precedes it.
+ */
+const SCROLLBAR_TAIL = /[█▀▄▐▌]+$/;
 /** opencode draws its panels behind a `┃` gutter; Claude draws multi-line commands behind `│`. */
 const LEADING_GUTTER = /^(\s*)[┃│]/;
 const RULE = /^[─╌━]+$/;
@@ -70,7 +74,7 @@ interface Row {
 function readRow(raw: string): Row {
   let body = raw;
   const bar = SCROLLBAR_TAIL.exec(body);
-  if (bar) body = body.slice(0, bar.index + bar[1].length);
+  if (bar) body = body.slice(0, bar.index);
   // Blank the gutter glyph instead of deleting it so the rows behind it keep their alignment.
   body = body.replace(LEADING_GUTTER, (_m, ws: string) => `${ws} `).trimEnd();
   const rule = RULE.test(body.trim());
@@ -84,6 +88,17 @@ function rowsMatching(rows: Row[], re: RegExp): number[] {
     if (re.test(row.text)) hits.push(i);
   });
   return hits;
+}
+
+/**
+ * The bottom-most row that looks like an approve option, if it is a real one (`strict`), else -1.
+ * The scan never goes past a look-alike: an earlier match could be text the model printed.
+ */
+function bottomOption(rows: Row[], like: RegExp, strict: RegExp): number {
+  for (let r = rows.length - 1; r >= 0; r--) {
+    if (like.test(rows[r].text)) return strict.test(rows[r].text) ? r : -1;
+  }
+  return -1;
 }
 
 function nearestAbove(rows: Row[], from: number, re: RegExp): number | null {
@@ -198,19 +213,12 @@ const CLAUDE_HEADER_LIKE = /^[^\p{L}\p{N}]*(?:bash command|create file|edit file
 const CLAUDE_QUESTION_LIKE = /do you want to (?:proceed|create|make|edit|write|delete)\b/i;
 
 function analyzeClaude(rows: Row[], cols: number): ScreenDialog | null {
-  // Claude's option row is a bare "1. Yes", so only one directly under a "Do you want to …?"
-  // question starts a dialog; any other "1. Yes" is counted as a duplicate below.
-  let option = -1;
-  let subject = "";
-  for (let r = rows.length - 1; r > 0; r--) {
-    const question = CLAUDE_OPTION.test(rows[r].text) ? CLAUDE_QUESTION.exec(rows[r - 1].text) : null;
-    if (question) {
-      option = r;
-      subject = question[1];
-      break;
-    }
-  }
-  if (option < 0) return null;
+  // Claude's option row is a bare "1. Yes": the bottom-most "1. Yes"-like row starts a dialog only
+  // when it is exactly that and sits directly under a "Do you want to …?" question.
+  const option = bottomOption(rows, OPTION_ONE_LIKE, CLAUDE_OPTION);
+  const asked = option > 0 ? CLAUDE_QUESTION.exec(rows[option - 1].text) : null;
+  if (!asked) return null;
+  const subject = asked[1];
   const file = CLAUDE_FILE_SUBJECT.exec(subject);
   // Only the questions seen in captures are recognised; "delete" has no capture, so it is left out.
   if (subject !== "proceed" && !file) return null;
@@ -258,13 +266,7 @@ const CODEX_HEADER_LIKE = /would you like to run the following command/i;
 const CODEX_OPTION = /^(?:›\s*)?1\.\s*Yes, proceed\b/;
 
 function analyzeCodex(rows: Row[]): ScreenDialog | null {
-  let option = -1;
-  for (let r = rows.length - 1; r >= 0; r--) {
-    if (CODEX_OPTION.test(rows[r].text)) {
-      option = r;
-      break;
-    }
-  }
+  const option = bottomOption(rows, OPTION_ONE_LIKE, CODEX_OPTION);
   if (option < 0) return null;
 
   // The header is the question, so there is no separate question row to count.
@@ -342,13 +344,7 @@ function highlightReason(screen: ScreenSnapshot, row: number, raw: string): stri
 }
 
 function analyzeOpencode(rows: Row[], screen: ScreenSnapshot): ScreenDialog | null {
-  let option = -1;
-  for (let r = rows.length - 1; r >= 0; r--) {
-    if (OPENCODE_OPTION.test(rows[r].text)) {
-      option = r;
-      break;
-    }
-  }
+  const option = bottomOption(rows, OPENCODE_OPTION_LIKE, OPENCODE_OPTION);
   if (option < 0) return null;
 
   // The header is the question, so there is no separate question row to count.
@@ -359,11 +355,12 @@ function analyzeOpencode(rows: Row[], screen: ScreenSnapshot): ScreenDialog | nu
   let headline = "";
   const header = nearestAbove(rows, option, OPENCODE_HEADER_LIKE);
   if (header !== null) {
-    // Only the shell and edit bodies have been captured; any other body is not trusted.
+    // Only the shell ("$ ") and edit ("→ Edit ") bodies have been captured; any other body is not trusted.
     const body = rows.slice(header + 1, option).find((r) => /^(?:\$|→) /.test(r.text));
     if (rows[header].text !== OPENCODE_HEADER || !body || !OPENCODE_OPTION_ROW.test(rows[option].text)) {
       reasons.push(REASON.shape);
     }
+    if (body && body.text.startsWith("→ ") && !body.text.startsWith("→ Edit ")) reasons.push(REASON.unknownKind);
     if (body) headline = body.text.slice(2);
   }
   return finish(rows, {
