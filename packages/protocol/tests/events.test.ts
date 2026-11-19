@@ -214,3 +214,18 @@ describe("legacy intercept approval ids", () => {
     expect(WireEventSchema.safeParse(resolve({ approval_id: "a".repeat(65) })).success).toBe(false);
   });
 });
+
+describe("refused prompts", () => {
+  const meta = { session_id: "s_1" };
+
+  it("accepts every reason the daemon drops a prompt for", () => {
+    for (const reason of ["approval-pending", "approval-just-cleared", "screen-busy", "queue-full"]) {
+      expect(WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: { reason } }).success).toBe(true);
+    }
+  });
+
+  it("rejects an unknown or missing reason", () => {
+    expect(WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: { reason: "nope" } }).success).toBe(false);
+    expect(WireEventSchema.safeParse({ event: "PROMPT_REFUSED", meta, payload: {} }).success).toBe(false);
+  });
+});

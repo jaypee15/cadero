@@ -114,6 +114,16 @@ export const AnswerApprovalSchema = z.object({
   }),
 });
 
+// The daemon dropped a phone prompt instead of typing it (an open or just-closed dialog, a
+// screen still catching up, or too many prompts waiting); the phone keeps the text and says why.
+export const PromptRefusedSchema = z.object({
+  event: z.literal("PROMPT_REFUSED"),
+  meta: metaSchema,
+  payload: z.object({
+    reason: z.enum(["approval-pending", "approval-just-cleared", "screen-busy", "queue-full"]),
+  }),
+});
+
 // A machine room multiplexes every daemon session; the phone learns which
 // sessions exist (and which have a desk terminal attached) from this list.
 export const MachineSessionSchema = z.object({
@@ -159,12 +169,14 @@ export const WireEventSchema = z.discriminatedUnion("event", [
   ApprovalPendingSchema,
   ApprovalClearedSchema,
   AnswerApprovalSchema,
+  PromptRefusedSchema,
 ]);
 
 export type TerminalData = z.infer<typeof TerminalDataSchema>;
 export type ApprovalPending = z.infer<typeof ApprovalPendingSchema>;
 export type ApprovalCleared = z.infer<typeof ApprovalClearedSchema>;
 export type AnswerApproval = z.infer<typeof AnswerApprovalSchema>;
+export type PromptRefused = z.infer<typeof PromptRefusedSchema>;
 export type InterceptRequired = z.infer<typeof InterceptRequiredSchema>;
 export type ResolveIntercept = z.infer<typeof ResolveInterceptSchema>;
 export type ExecuteAgentPrompt = z.infer<typeof ExecuteAgentPromptSchema>;
