@@ -2,8 +2,9 @@ import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { AgentName } from "../src/agents.js";
 import { ScreenModel } from "../src/daemon/screen.js";
-import { analyzeScreen, DIALOG_CAP, type ScreenDialog } from "../src/daemon/screenDialogs.js";
+import { analyzeScreen, DIALOG_CAP, selectionOnScreen, type ScreenDialog } from "../src/daemon/screenDialogs.js";
 import { FIXTURE_DIR, loadFixture, replay } from "./fixtures/replay.js";
+import { BLOCKING_SCREENS, IDLE_WITH_LIST } from "./fixtures/selectionScreens.js";
 
 const CSI = "\u001b[";
 
@@ -404,6 +405,46 @@ describe("analyzeScreen against text imitating a dialog (written onto real final
     expect(d.card.length).toBeLessThanOrEqual(DIALOG_CAP);
     expect(d.card.endsWith("❯ 1. Yes")).toBe(true);
     expect(d.headline.length).toBeLessThanOrEqual(500);
+    screen.dispose();
+  });
+});
+
+describe("selectionOnScreen (blocks phone prompts only)", () => {
+  const captures = readdirSync(FIXTURE_DIR)
+    .filter((f) => f.endsWith(".jsonl"))
+    .map((f) => f.replace(/\.jsonl$/, ""));
+
+  it.each(captures)("%s: fires on exactly the settled frames that show a known dialog", async (name) => {
+    let frames = 0;
+    const mismatches: string[] = [];
+    const screen = await replay(name, (s) => {
+      if (s.inSyncUpdate()) return;
+      frames++;
+      const snap = s.snapshot();
+      const dialog = analyzeScreen(agentOf(name), snap) !== null;
+      if (selectionOnScreen(snap) !== dialog) mismatches.push(`frame ${frames}: dialog=${dialog}`);
+    });
+    expect(frames).toBeGreaterThan(0);
+    expect(mismatches).toEqual([]);
+    screen.dispose();
+  });
+
+  async function screenOf(bytes: string): Promise<ScreenModel> {
+    const screen = new ScreenModel(120, 40);
+    await screen.write(bytes);
+    return screen;
+  }
+
+  it.each(Object.entries(BLOCKING_SCREENS))("%s: blocks, with no card for any agent", async (_name, bytes) => {
+    const screen = await screenOf(bytes);
+    expect(selectionOnScreen(screen.snapshot())).toBe(true);
+    for (const agent of ["claude", "codex", "opencode"] as const) expect(analyzeScreen(agent, screen.snapshot())).toBeNull();
+    screen.dispose();
+  });
+
+  it("an idle prompt under a numbered list in the model's prose does not block", async () => {
+    const screen = await screenOf(IDLE_WITH_LIST);
+    expect(selectionOnScreen(screen.snapshot())).toBe(false);
     screen.dispose();
   });
 });

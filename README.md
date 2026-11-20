@@ -96,6 +96,9 @@ dialog's rows as you see them, from its header down to the approve option.
 - No card at all: any dialog the screen rules do not recognise, such as an
   agent's "do you trust this folder" screen or Claude's delete-file dialog.
   Answer those at your desk.
+- Dialogs Cadero doesn't recognise still hold back phone prompts: a
+  highlighted numbered menu, or a footer such as "Enter to confirm" or
+  "Press enter to continue", keeps a prompt from being typed into it.
 - Approve is checked again when you tap it: the key is written only if the
   same dialog is still on screen and still complete. If it changed or was
   answered at the desk, nothing is written.
@@ -104,8 +107,8 @@ dialog's rows as you see them, from its header down to the approve option.
   example Claude Code with `defaultMode: "auto"`, or Codex with
   `approvals_reviewer = "auto_review"`) shows none. Cadero does not change
   those settings.
-- In daemon sessions, phone prompts are not typed while an approval is
-  open, just after one closes, or while the agent's screen is still drawing:
+- In daemon sessions, phone prompts are not typed while a dialog is on
+  screen, just after one closes, or while the agent's screen is still drawing:
   the first key of a prompt could answer a dialog. The phone says why and
   keeps your text.
 - Nothing is approved automatically: `.caderorc` `safeCommands` is no longer

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { AgentName } from "../agents.js";
 import type { ScreenSnapshot } from "./screen.js";
-import { analyzeScreen, type ScreenDialog } from "./screenDialogs.js";
+import { analyzeScreen, selectionOnScreen, type ScreenDialog } from "./screenDialogs.js";
 
 export interface PendingApproval {
   id: string;
@@ -116,13 +116,15 @@ export class ApprovalWatcher {
   }
 
   /**
-   * Whether any dialog of this agent is drawn now, pending or not. A dialog can be on screen
+   * Whether any dialog of this agent is drawn now, pending or not, including menus Cadero raises
+   * no card for (folder trust, plan mode, "Press enter to continue"). A dialog can be on screen
    * with no card (already answered, or redrawn identically without an analysed gap), and text
    * typed into it would answer it.
    */
   dialogOnScreen(): boolean {
     if (this.ended) return false;
-    return analyzeScreen(this.opts.agent, this.opts.screen()) !== null;
+    const screen = this.opts.screen();
+    return analyzeScreen(this.opts.agent, screen) !== null || selectionOnScreen(screen);
   }
 
   /** The agent exited: nothing on its screen can be answered any more. */

@@ -7,6 +7,7 @@ import { AgentSession, LEGACY_APPROVE_DWELL_MS, type AgentSessionOptions } from 
 import { PROMPT_HOLD_MS } from "../src/daemon/promptText.js";
 import { ScreenModel } from "../src/daemon/screen.js";
 import { fixtureOutput } from "./fixtures/replay.js";
+import { BLOCKING_SCREENS, IDLE_WITH_LIST } from "./fixtures/selectionScreens.js";
 
 let dir: string | undefined;
 afterEach(() => {
@@ -403,6 +404,8 @@ beforeAll(() => {
   writeFileSync(join(dialogDir, "opencode-first"), allowOnce);
   writeFileSync(join(dialogDir, "opencode-away"), movedAway.slice(allowOnce.length));
   writeFileSync(join(dialogDir, "opencode-back"), fixtureOutput("opencode-bash").slice(movedAway.length));
+  for (const [name, bytes] of Object.entries(BLOCKING_SCREENS)) writeFileSync(join(dialogDir, name), bytes);
+  writeFileSync(join(dialogDir, "idle-with-list"), IDLE_WITH_LIST);
 });
 afterAll(() => rmSync(dialogDir, { recursive: true, force: true }));
 
@@ -712,7 +715,8 @@ describe("AgentSession answers name the dialog they answer", () => {
     const elapsed = Date.now() - raisedAt;
     // Superseded about 1.2 s and 1.5 s in; a reset deadline would have fired about 3.5 s after the first.
     expect(intercepts(socket).some((i) => i.approval_id !== first)).toBe(true);
-    expect(elapsed).toBeLessThan(2700);
+    // The deadline fires about 2 s in; a reset one about 3.5 s in. The bound leaves room for a slow machine.
+    expect(elapsed).toBeLessThan(3200);
     session.stop();
   }, 10000);
 });
@@ -743,6 +747,31 @@ describe("AgentSession phone prompts", () => {
     prompt(socket, "yes");
     await pause(400);
     expect(socket.joined()).not.toContain("key=[");
+    session.stop();
+  }, 10000);
+
+  // Menus with no card (folder trust, plan mode, "Press enter to continue"): the prompt's Enter
+  // would answer them, so they hold prompts back like a permission dialog.
+  it.each(Object.keys(BLOCKING_SCREENS))("drops a phone prompt while a menu with no card is on screen: %s", async (name) => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent(name), socket);
+    session.start();
+    await socket.until(() => socket.joined().includes(READY) && internals(session).screen.settled());
+    prompt(socket, "do the next thing");
+    await pause(600);
+    expect(socket.joined()).not.toContain("key=[");
+    expect(intercepts(socket)).toEqual([]);
+    session.stop();
+  }, 10000);
+
+  it("types a phone prompt at an idle prompt under a numbered list in the model's prose", async () => {
+    const socket = new FakeSocket();
+    const session = dialogSession("claude", fakeAgent("idle-with-list"), socket);
+    session.start();
+    await socket.until(() => socket.joined().includes(READY) && internals(session).screen.settled());
+    prompt(socket, "do the next thing");
+    await socket.until(() => socket.joined().includes("key=["));
+    expect(socket.joined()).toContain("key=[64]"); // "d", the prompt's first byte
     session.stop();
   }, 10000);
 

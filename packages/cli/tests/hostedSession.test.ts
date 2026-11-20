@@ -374,6 +374,66 @@ describe("HostedSession approvals", () => {
   });
 });
 
+describe("HostedSession desk race (opencode)", () => {
+  /** opencode answers whichever label is highlighted, and a desk arrow moves it before the repaint is parsed. */
+  it("refuses a phone APPROVE within 250 ms of a desk keystroke; Deny and later Approves go through", async () => {
+    const writes: string[] = [];
+    let dataCb: (c: string) => void = () => undefined;
+    const pty: PtySession = {
+      pid: 4244,
+      onData: (cb) => (dataCb = cb),
+      onExit: () => undefined,
+      write: (d) => writes.push(d),
+      resize: () => undefined,
+      kill: () => undefined,
+    };
+    let t = 1000;
+    const session = new HostedSession({
+      id: "s_race01", agent: "opencode", command: "opencode", args: [], cwd: "/", env: {}, cols: 120, rows: 40,
+      spawn: () => pty, now: () => t,
+    });
+    session.start();
+    // opencode-bash inputs: 0 prompt, 1 Enter, 2 Right. Before input 2, "Allow once" is highlighted.
+    dataCb(fixtureOutput("opencode-bash", 2));
+    await internals(session).screen.whenSettled(2000);
+    const id = session.pendingApproval!.id;
+    expect(session.pendingApproval!.complete).toBe(true);
+    session.deskWrite("\u001b[C"); // Right: opencode moves the highlight; its repaint is not here yet
+    expect(writes).toEqual(["\u001b[C"]);
+    t += 249;
+    expect(session.answerApproval(id, "APPROVE")).toBe(false);
+    expect(writes).toEqual(["\u001b[C"]);
+    t += 1;
+    expect(session.answerApproval(id, "APPROVE")).toBe(true);
+    expect(writes).toEqual(["\u001b[C", "\r"]);
+    session.kill();
+  });
+
+  it("Deny is never held back by a desk keystroke: Esc means the same on every option", async () => {
+    const writes: string[] = [];
+    let dataCb: (c: string) => void = () => undefined;
+    const pty: PtySession = {
+      pid: 4245,
+      onData: (cb) => (dataCb = cb),
+      onExit: () => undefined,
+      write: (d) => writes.push(d),
+      resize: () => undefined,
+      kill: () => undefined,
+    };
+    const session = new HostedSession({
+      id: "s_race02", agent: "opencode", command: "opencode", args: [], cwd: "/", env: {}, cols: 120, rows: 40,
+      spawn: () => pty, now: () => 1000,
+    });
+    session.start();
+    dataCb(fixtureOutput("opencode-bash", 2));
+    await internals(session).screen.whenSettled(2000);
+    session.deskWrite("\u001b[C");
+    expect(session.answerApproval(session.pendingApproval!.id, "DENY")).toBe(true);
+    expect(writes).toEqual(["\u001b[C", "\u001b"]);
+    session.kill();
+  });
+});
+
 describe("HostedSession screen", () => {
   it("analyses one frame per parsed write and none inside a synchronized update", async () => {
     const { session, pty } = fakeSession();

@@ -37,6 +37,12 @@ export class HostedSession {
   /** Enough for a reattach to show context; full TUIs redraw anyway. */
   static readonly SCROLLBACK_LIMIT = 65536;
   private static readonly REDRAW_NUDGE_MS = 50;
+  /**
+   * opencode's Enter confirms whichever label is highlighted, and a desk arrow key moves the
+   * highlight before its repaint reaches the screen model. A phone APPROVE this soon after a desk
+   * keystroke could press Enter on the newly highlighted option, so it is refused.
+   */
+  static readonly DESK_RACE_MS = 250;
   readonly id: string;
   readonly agent: AgentName;
   readonly cwd: string;
@@ -55,6 +61,7 @@ export class HostedSession {
   /** What the desk terminal shows, sized like the PTY: approvals are read from it. */
   private screen: ScreenModel | undefined;
   private watcher: ApprovalWatcher | undefined;
+  private lastDeskWriteAt = -Infinity;
 
   constructor(opts: HostedSessionOptions) {
     this.opts = opts;
@@ -247,6 +254,14 @@ export class HostedSession {
 
   /** An analysis failure refuses the answer: nothing is written to the agent. */
   answerApproval(id: string, decision: "APPROVE" | "DENY"): boolean {
+    // Deny is Esc, which means the same whichever option is highlighted.
+    if (
+      this.agent === "opencode" &&
+      decision === "APPROVE" &&
+      this.now() - this.lastDeskWriteAt < HostedSession.DESK_RACE_MS
+    ) {
+      return false;
+    }
     try {
       return this.watcher?.answer(id, decision) ?? false;
     } catch {
@@ -256,10 +271,15 @@ export class HostedSession {
 
   /**
    * Desk keystrokes go straight to the agent. They are no signal for approvals: a card clears
-   * when its dialog leaves the screen, whoever answered it.
+   * when its dialog leaves the screen, whoever answered it. Their time is kept for DESK_RACE_MS.
    */
   deskWrite(data: string): void {
+    this.lastDeskWriteAt = this.now();
     this.write(data);
+  }
+
+  private now(): number {
+    return (this.opts.now ?? Date.now)();
   }
 
   /** A listener bug must not escape into the node-pty callback. */

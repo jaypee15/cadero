@@ -374,6 +374,36 @@ function analyzeOpencode(rows: Row[], screen: ScreenSnapshot): ScreenDialog | nu
   });
 }
 
+// --- Any selection menu ---------------------------------------------------------------------
+//
+// Agents draw more menus than the permission dialogs above: folder trust (Claude, and Codex's,
+// which writes the answer into its config), plan-mode exit, AskUserQuestion, "Press enter to
+// continue". Cadero raises no card for them, but a phone prompt's trailing Enter would answer
+// one. These rules only ever hold prompts back, so they may be broad.
+
+/** A highlighted numbered option: "❯ 1. Yes" (Claude), "› 1. Yes" (Codex). */
+const SELECTION_CURSOR = /^[❯›]\s*\d+\.\s+\S/;
+/** The next option of the same menu, drawn without the cursor. */
+const SELECTION_NEXT = /^\d+\.\s+\S/;
+/** How far below the highlighted option the next one may sit (a wrapped option takes rows). */
+const SELECTION_REACH = 3;
+/** Footers that say Enter answers what is on screen. */
+const ENTER_FOOTER = /\b(?:enter to (?:confirm|continue|select)|press enter|esc to cancel|enter confirm)\b/i;
+
+/**
+ * Whether the screen shows something a phone prompt's Enter would answer: a highlighted numbered
+ * option followed by another option, or a footer naming Enter or Esc. It never raises a card and
+ * never approves: it only blocks phone prompts. True on every frame of the captured dialogs.
+ */
+export function selectionOnScreen(screen: ScreenSnapshot): boolean {
+  const rows = screen.lines.map((line) => line.replace(/^[\s┃│]+/, "").trim());
+  return rows.some(
+    (row, i) =>
+      ENTER_FOOTER.test(row) ||
+      (SELECTION_CURSOR.test(row) && rows.slice(i + 1, i + 1 + SELECTION_REACH).some((next) => SELECTION_NEXT.test(next))),
+  );
+}
+
 /**
  * The agent's permission dialog on this screen, or null when none is drawn. Pure: the same
  * snapshot always gives the same answer. When in doubt the dialog is incomplete (Deny-only),

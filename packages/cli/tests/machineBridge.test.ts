@@ -9,6 +9,7 @@ import { HostedSession } from "../src/daemon/hostedSession.js";
 import { MachineBridge, type BridgeSocket } from "../src/daemon/machineBridge.js";
 import type { PtySession } from "../src/pty.js";
 import { fixtureOutput } from "./fixtures/replay.js";
+import { BLOCKING_SCREENS, IDLE_WITH_LIST } from "./fixtures/selectionScreens.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -527,9 +528,34 @@ describe("MachineBridge phone prompts", () => {
     const { pty, bridge, prompt, refusals } = await setup();
     pty.emit(fixtureOutput("claude-bash")); // the desk may show the dialog already
     prompt("1 then do something else"); // its "1" would answer the dialog
-    await new Promise((r) => setTimeout(r, 1300));
+    await until(() => refusals().length > 0, 3000);
     expect(pty.writes).toEqual([]);
     expect(refusals()).toEqual(["approval-pending"]);
+    await bridge.stop();
+  });
+
+  // Menus with no card (folder trust, plan mode, "Press enter to continue"): the prompt's Enter
+  // would answer them, so they hold prompts back like a permission dialog.
+  it.each(Object.entries(BLOCKING_SCREENS))("a menu with no card holds the prompt back: %s", async (_name, bytes) => {
+    for (const agent of ["claude", "codex"] as const) {
+      const { pty, session, bridge, prompt, refusals } = await setup(agent);
+      pty.emit(bytes);
+      prompt("do the next thing");
+      await until(() => refusals().length > 0, 3000);
+      expect(refusals()).toEqual(["approval-pending"]);
+      expect(pty.writes).toEqual([]);
+      expect(session.pendingApproval).toBeUndefined();
+      await bridge.stop();
+    }
+  });
+
+  it("an idle prompt under a numbered list in the model's prose takes the prompt", async () => {
+    const { pty, bridge, prompt, refusals } = await setup();
+    pty.emit(IDLE_WITH_LIST);
+    prompt("do the next thing");
+    await until(() => pty.writes.length > 0, 3000);
+    expect(pty.writes).toEqual(["do the next thing\r"]);
+    expect(refusals()).toEqual([]);
     await bridge.stop();
   });
 
@@ -571,7 +597,7 @@ describe("MachineBridge phone prompts", () => {
     const { pty, bridge, prompt, refusals } = await setup();
     pty.emit("\u001b[?2026h\rWorking…"); // a synchronized update the agent never closes; no dialog
     prompt("next task");
-    await new Promise((r) => setTimeout(r, 1300));
+    await until(() => refusals().length > 0, 3000);
     expect(pty.writes).toEqual([]);
     expect(refusals()).toEqual(["screen-busy"]);
     await bridge.stop();
