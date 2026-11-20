@@ -44,7 +44,7 @@ export interface RefusedPrompt {
 export function refusedPromptText(reason: PromptRefusalReason): string {
   switch (reason) {
     case "approval-pending":
-      return "Not sent — answer the approval first";
+      return "Not sent — answer the dialog on the agent's screen first";
     case "queue-full":
       return "Not sent — too many prompts waiting";
     case "approval-just-cleared":
@@ -306,7 +306,7 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
     if (!wasOnline) resyncActive(rt);
   }
 
-  /** "Answer the approval first" is moot once no approval is pending. True when it cleared one. */
+  /** The approval-pending notice is moot once no approval is pending. True when it cleared one. */
   function dropApprovalNotice(session: MachineSessionView): boolean {
     if (session.approval || session.refusedPrompt?.reason !== "approval-pending") return false;
     session.refusedPrompt = null;

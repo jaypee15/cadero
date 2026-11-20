@@ -600,7 +600,7 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
   });
 
   it("names every refusal reason in words", () => {
-    expect(refusedPromptText("approval-pending")).toBe("Not sent — answer the approval first");
+    expect(refusedPromptText("approval-pending")).toBe("Not sent — answer the dialog on the agent's screen first");
     expect(refusedPromptText("approval-just-cleared")).toBe("Not sent — try again in a moment");
     expect(refusedPromptText("screen-busy")).toBe("Not sent — try again in a moment");
     expect(refusedPromptText("queue-full")).toBe("Not sent — too many prompts waiting");

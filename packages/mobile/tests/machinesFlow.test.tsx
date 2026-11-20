@@ -514,12 +514,12 @@ describe("machine approval cards", () => {
 
     deliver(socket, pendingEvent("a_9"));
     deliver(socket, refusal("approval-pending", promptIdOf(socket, 0)));
-    expect(await screen.findByText("Not sent — answer the approval first")).toBeDefined();
+    expect(await screen.findByText("Not sent — answer the dialog on the agent's screen first")).toBeDefined();
     expect(promptInput().value).toBe("1 and carry on");
 
     // Answered: the notice goes, the text stays, and the user sends it again.
     deliver(socket, { event: "APPROVAL_CLEARED", meta: { session_id: SESSION }, payload: { approval_id: "a_9", outcome: "desk" } });
-    await waitFor(() => expect(screen.queryByText("Not sent — answer the approval first")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Not sent — answer the dialog on the agent's screen first")).toBeNull());
     expect(promptInput().disabled).toBe(false);
     expect(promptInput().value).toBe("1 and carry on");
     fireEvent.click(screen.getByRole("button", { name: /send/i }));
