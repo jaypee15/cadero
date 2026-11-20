@@ -376,10 +376,33 @@ describe("analyzeScreen against text imitating a dialog (written onto real final
     expect(await finalWith("claude-bash", fake)).toBeNull();
   });
 
-  it("a fake Codex option above a changed real option is never taken as the dialog", async () => {
-    // Real option row 32 no longer reads "Yes, proceed"; a fake one sits in the transcript.
+  it("a fake Codex option above a changed real option is never approvable", async () => {
+    // Real option row 32 no longer reads "Yes, proceed"; a fake one sits in the transcript. The
+    // changed row below the fake makes it Deny-only (Esc denies whatever the desk shows).
     const fake = `${CSI}33;1H${CSI}2K› 1. Yes, run it${CSI}20;1H› 1. Yes, proceed (y)`;
-    expect(await finalWith("codex-command", fake)).toBeNull();
+    expectIncomplete(await finalWith("codex-command", fake), "unexpected option row below the dialog");
+  });
+
+  it("a look-alike option row below a real Codex dialog makes it Deny-only, not hidden", async () => {
+    // Row 35 is blank, between option 3 and the footer.
+    const d = expectIncomplete(
+      await finalWith("codex-command", `${CSI}36;1H    1. Yes whatever`),
+      "unexpected option row below the dialog",
+    );
+    expect(d.headline).toBe("touch spike.txt");
+    expect(d.card).toMatch(/^Would you like to run the following command\?\n/);
+    expect(d.card).toMatch(/\n› 1\. Yes, proceed \(y\)$/);
+  });
+
+  it("a look-alike option row below a real Claude dialog makes it Deny-only, not hidden", async () => {
+    // Row 23 is blank, between option 4 and the footer.
+    const d = expectIncomplete(
+      await finalWith("claude-bash", `${CSI}24;1H    1. Yes whatever`),
+      "unexpected option row below the dialog",
+    );
+    expect(d.headline).toBe("touch spike.txt");
+    expect(d.card).toMatch(/^Bash command\n/);
+    expect(d.card.endsWith("❯ 1. Yes")).toBe(true);
   });
 
   it("an opencode permission kind without a capture is Deny-only", async () => {

@@ -30,6 +30,7 @@ const REASON = {
   headers: "more than one dialog header on screen",
   questions: "more than one question on screen",
   options: "more than one approve option on screen",
+  optionBelow: "unexpected option row below the dialog",
   selectionMoved: "selection moved",
   notAllowOnce: "selection not on Allow once",
   unknownKind: "unrecognised permission kind",
@@ -91,14 +92,18 @@ function rowsMatching(rows: Row[], re: RegExp): number[] {
 }
 
 /**
- * The bottom-most row that looks like an approve option, if it is a real one (`strict`), else -1.
- * The scan never goes past a look-alike: an earlier match could be text the model printed.
+ * The bottom-most real (`strict`) approve option row, or -1, and whether a row that only looks
+ * like one (`like`) sits below it. Such a row makes the dialog Deny-only rather than hiding it:
+ * the desk still shows a dialog, and a wrapped option or model text can look like an option.
+ * Rows above the chosen one are never the dialog's option; a look-alike there is a duplicate.
  */
-function bottomOption(rows: Row[], like: RegExp, strict: RegExp): number {
+function bottomOption(rows: Row[], like: RegExp, strict: RegExp): { option: number; reasons: string[] } {
+  let below = false;
   for (let r = rows.length - 1; r >= 0; r--) {
-    if (like.test(rows[r].text)) return strict.test(rows[r].text) ? r : -1;
+    if (strict.test(rows[r].text)) return { option: r, reasons: below ? [REASON.optionBelow] : [] };
+    if (like.test(rows[r].text)) below = true;
   }
-  return -1;
+  return { option: -1, reasons: [] };
 }
 
 function nearestAbove(rows: Row[], from: number, re: RegExp): number | null {
@@ -213,9 +218,9 @@ const CLAUDE_HEADER_LIKE = /^[^\p{L}\p{N}]*(?:bash command|create file|edit file
 const CLAUDE_QUESTION_LIKE = /do you want to (?:proceed|create|make|edit|write|delete)\b/i;
 
 function analyzeClaude(rows: Row[], cols: number): ScreenDialog | null {
-  // Claude's option row is a bare "1. Yes": the bottom-most "1. Yes"-like row starts a dialog only
-  // when it is exactly that and sits directly under a "Do you want to …?" question.
-  const option = bottomOption(rows, OPTION_ONE_LIKE, CLAUDE_OPTION);
+  // Claude's option row is a bare "1. Yes": the bottom-most exact one starts a dialog only when it
+  // sits directly under a "Do you want to …?" question.
+  const { option, reasons: optionReasons } = bottomOption(rows, OPTION_ONE_LIKE, CLAUDE_OPTION);
   const asked = option > 0 ? CLAUDE_QUESTION.exec(rows[option - 1].text) : null;
   if (!asked) return null;
   const subject = asked[1];
@@ -225,7 +230,7 @@ function analyzeClaude(rows: Row[], cols: number): ScreenDialog | null {
   const kind: ScreenDialogKind = file ? "claude-file" : "claude-bash";
   const question = option - 1;
 
-  const reasons = duplicateReasons(rows, CLAUDE_HEADER_LIKE, CLAUDE_QUESTION_LIKE, OPTION_ONE_LIKE);
+  const reasons = [...optionReasons, ...duplicateReasons(rows, CLAUDE_HEADER_LIKE, CLAUDE_QUESTION_LIKE, OPTION_ONE_LIKE)];
   // "1" picks option 1 whatever is highlighted, but a moved highlight means someone is at the desk.
   if (!rows[option].text.startsWith("❯")) reasons.push(REASON.selectionMoved);
 
@@ -266,11 +271,11 @@ const CODEX_HEADER_LIKE = /would you like to run the following command/i;
 const CODEX_OPTION = /^(?:›\s*)?1\.\s*Yes, proceed\b/;
 
 function analyzeCodex(rows: Row[]): ScreenDialog | null {
-  const option = bottomOption(rows, OPTION_ONE_LIKE, CODEX_OPTION);
+  const { option, reasons: optionReasons } = bottomOption(rows, OPTION_ONE_LIKE, CODEX_OPTION);
   if (option < 0) return null;
 
   // The header is the question, so there is no separate question row to count.
-  const reasons = duplicateReasons(rows, CODEX_HEADER_LIKE, null, OPTION_ONE_LIKE);
+  const reasons = [...optionReasons, ...duplicateReasons(rows, CODEX_HEADER_LIKE, null, OPTION_ONE_LIKE)];
   if (!rows[option].text.startsWith("›")) reasons.push(REASON.selectionMoved);
 
   let headline = "";
@@ -344,11 +349,11 @@ function highlightReason(screen: ScreenSnapshot, row: number, raw: string): stri
 }
 
 function analyzeOpencode(rows: Row[], screen: ScreenSnapshot): ScreenDialog | null {
-  const option = bottomOption(rows, OPENCODE_OPTION_LIKE, OPENCODE_OPTION);
+  const { option, reasons: optionReasons } = bottomOption(rows, OPENCODE_OPTION_LIKE, OPENCODE_OPTION);
   if (option < 0) return null;
 
   // The header is the question, so there is no separate question row to count.
-  const reasons = duplicateReasons(rows, OPENCODE_HEADER_LIKE, null, OPENCODE_OPTION_LIKE);
+  const reasons = [...optionReasons, ...duplicateReasons(rows, OPENCODE_HEADER_LIKE, null, OPENCODE_OPTION_LIKE)];
   const highlight = highlightReason(screen, option, rows[option].raw);
   if (highlight) reasons.push(highlight);
 
