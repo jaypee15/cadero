@@ -342,7 +342,7 @@ describe("runCli", () => {
       expect(stdin.isRaw).toBe(true);
       act(stdin);
       expect(await run).toBe(expectedCode);
-      return { stdin, errs };
+      return { stdin, errs, lines };
     }
 
     it("Enter on the terminal ends the wait and starts the agent", async () => {
@@ -362,7 +362,11 @@ describe("runCli", () => {
     });
 
     it("Ctrl-C at the wait exits 130 without starting the agent", async () => {
-      const { stdin, errs } = await firstRun((stdin) => stdin.write("\u0003"), 130);
+      const { stdin, errs, lines } = await firstRun((stdin) => stdin.write("\u0003"), 130);
+      // One line says how to get the QR back: the machine is already saved.
+      expect(errs.filter((l) => l.includes("Cancelled"))).toHaveLength(1);
+      expect(errs[errs.length - 1]).toBe("Cancelled. Run `cadero pair` to show the QR again.");
+      expect(lines.join("\n")).not.toContain("Cancelled");
       expect(errs.join("\n")).not.toContain("not found on PATH");
       expect(errs.join("\n")).not.toContain("cadero start now runs");
       expect(stdin.rawModes).toEqual([true, false]);

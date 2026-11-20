@@ -299,6 +299,8 @@ export function createMachineStore(options: MachineStoreOptions = {}): MachineSt
         session.ended = true;
         session.endedReason = "session ended";
         session.approval = null;
+        // Gone without a SESSION_ENDED is still ended: its prompts are no longer this phone's to claim.
+        rt.promptsOut.delete(session.id);
       }
     }
     if (!wasOnline) resyncActive(rt);

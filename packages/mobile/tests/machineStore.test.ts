@@ -566,6 +566,18 @@ describe("createMachineStore convergence and daemon presence (scripted socket)",
     expect(session(env.store).refusedPrompt).toMatchObject({ prompt: "p2" });
   });
 
+  it("forgets a session's prompts when it vanishes from the state, as when it ends", async () => {
+    const env = await scripted();
+    const old = await send(env, "old");
+    env.daemon(stateEvent([])); // the session is gone without a SESSION_ENDED
+    expect(session(env.store).ended).toBe(true);
+    // Listed again (a stale state), its old prompts are no longer this phone's to claim.
+    env.daemon(stateEvent([SESSION]));
+    expect(session(env.store).ended).toBe(false);
+    env.daemon(refused("screen-busy", old));
+    expect(session(env.store).refusedPrompt).toBeNull();
+  });
+
   it("the answer-the-approval-first notice goes when that session's approval clears", async () => {
     const env = await scripted();
     env.daemon({

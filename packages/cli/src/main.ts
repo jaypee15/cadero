@@ -362,7 +362,11 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
           out("Press Enter once you've scanned the code…");
           const outcome = await (opts.waitForEnter ?? (() => waitForEnterOn(io.stdin)))();
           // Ctrl-C at the wait: what it would have done in cooked mode (128 + SIGINT).
-          if (outcome === "cancel") return 130;
+          // The machine is already saved, so `cadero pair` shows this same QR again.
+          if (outcome === "cancel") {
+            err("Cancelled. Run `cadero pair` to show the QR again.");
+            return 130;
+          }
         }
       }
       err(

@@ -55,11 +55,15 @@ export function CaderoApp({
   // when the refusal arrives while its session is the one shown: refusals seen (or missed)
   // before the user opened this session leave the input alone, though their notice shows.
   const activeKey = machineMode ? `${machineSnap.active!.roomId}/${activeMachineSession!.id}` : null;
-  const restoreFloor = useRef<{ key: string | null; seq: number }>({ key: null, seq: 0 });
-  if (restoreFloor.current.key !== activeKey) {
-    restoreFloor.current = { key: activeKey, seq: latestRefusalSeq(machineSnap.machines) };
-  }
-  const restorable = refusedPrompt && refusedPrompt.seq > restoreFloor.current.seq ? refusedPrompt : null;
+  // The floor is the newest refusal seen when this session was opened, kept as state and reset
+  // during render when the shown session changes (React's "adjust state on prop change" pattern).
+  const [restoreFloor, setRestoreFloor] = useState(() => ({
+    key: activeKey,
+    seq: latestRefusalSeq(machineSnap.machines),
+  }));
+  const floorSeq = restoreFloor.key === activeKey ? restoreFloor.seq : latestRefusalSeq(machineSnap.machines);
+  if (restoreFloor.key !== activeKey) setRestoreFloor({ key: activeKey, seq: floorSeq });
+  const restorable = refusedPrompt && refusedPrompt.seq > floorSeq ? refusedPrompt : null;
   // The approval whose card the user minimized to look at the terminal. Per
   // id, so a new dialog always shows its card; minimizing never answers.
   const [minimizedApproval, setMinimizedApproval] = useState<string | null>(null);
