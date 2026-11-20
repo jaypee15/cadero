@@ -357,6 +357,36 @@ describe("MachineBridge approvals", () => {
     await until(() => socket.terminal(id).includes("key=[1b]"));
     await bridge.stop();
   });
+
+  // The phone hides its card as soon as it answers; a refused answer must bring it back.
+  it("re-sends the pending card at once when the phone's answer is refused", async () => {
+    const { bridge, socket, session, id, pending } = await setup(agent(incomplete), false);
+    const approvalId = pending.payload.approval_id;
+    const cards = () => socket.sent.filter((e) => e.event === "APPROVAL_PENDING" && e.meta.session_id === id);
+    const before = cards().length;
+    // Approve on an incomplete card, then an answer naming a dialog that is gone.
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: approvalId, decision: "APPROVE" } });
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: id }, payload: { approval_id: "a_stale0", decision: "DENY" } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(cards().slice(before)).toEqual([pending, pending]);
+    expect(socket.terminal(id)).not.toContain("key=[");
+    expect(session.pendingApproval?.id).toBe(approvalId);
+    await bridge.stop();
+  });
+
+  it("re-sends nothing for a refused answer when no card is pending", async () => {
+    const socket = new FakeSocket();
+    const sessions = new Map<string, HostedSession>();
+    const s = bash("s_nocard", "sleep 5");
+    sessions.set(s.id, s);
+    const bridge = new MachineBridge({ label: "M", socket, source: { listSessions: () => [...sessions.values()], getSession: (i) => sessions.get(i) } });
+    await bridge.start();
+    const sent = socket.sent.length;
+    socket.receive({ event: "ANSWER_APPROVAL", meta: { session_id: s.id }, payload: { approval_id: "a_stale0", decision: "APPROVE" } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(socket.sent.slice(sent)).toEqual([]);
+    await bridge.stop();
+  });
 });
 
 describe("MachineBridge bookkeeping", () => {

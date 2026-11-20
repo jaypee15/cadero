@@ -36,6 +36,41 @@ export function stripAll(text: string, patterns: RegExp[]): string {
   return out;
 }
 
+/**
+ * Mouse button-code bits for motion (32) and the wheel (64). Reports with either bit arrive on
+ * their own when the pointer moves or scrolls; a press or release is a person clicking (a click
+ * can move opencode's highlight), so only those count as desk input.
+ */
+const MOUSE_PASSIVE_BITS = 32 | 64;
+
+/** SGR mouse report: CSI < button ; x ; y M|m. */
+const SGR_MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g;
+/** X10 mouse report: CSI M then three bytes, the first being 32 + button code. */
+const X10_MOUSE = /\x1b\[M([\s\S])[\s\S]{2}/g;
+
+/**
+ * Automatic replies and reports the desk terminal sends on its own (focus, answers to the agent's
+ * queries). They are not a person at the keyboard.
+ */
+const TERMINAL_REPORTS: RegExp[] = [
+  /\x1b\[[IO]/g, // focus in/out
+  /\x1b\[\d+;\d+R/g, // cursor position report
+  /\x1b\[[?>][\d;]*c/g, // DA1/DA2 replies
+  /\x1b\[\?\d+;\d+\$y/g, // DECRPM
+  /\x1b\[\?\d+u/g, // kitty keyboard query reply
+  /\x1bP[\s\S]*?\x1b\\/g, // DCS replies (XTVERSION)
+  /\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, // OSC replies
+];
+
+/** Desk input with the terminal's own reports (focus, mouse motion and wheel, query replies) removed. */
+export function stripTerminalReports(data: string): string {
+  const passive = (whole: string, code: number) => ((code & MOUSE_PASSIVE_BITS) !== 0 ? "" : whole);
+  const out = data
+    .replace(SGR_MOUSE, (whole, button: string) => passive(whole, Number(button)))
+    .replace(X10_MOUSE, (whole, byte: string) => passive(whole, byte.charCodeAt(0) - 32));
+  return stripAll(out, TERMINAL_REPORTS);
+}
+
 /** DEC private modes an agent sets once at startup and that a reattach must restore. */
 const TRACKED_MODES = [2004, 1004, 1000, 1002, 1003, 1006, 1049, 25] as const;
 const DEFAULT_ON = new Set<number>([25]);

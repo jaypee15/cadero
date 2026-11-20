@@ -2,7 +2,7 @@ import type { AgentName } from "../agents.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./approvals.js";
 import { feedScreen, ScreenModel } from "./screen.js";
 import { createPtySession, type PtyOptions, type PtySession } from "../pty.js";
-import { safeTruncate, TerminalModeTracker } from "../terminalSequences.js";
+import { safeTruncate, stripTerminalReports, TerminalModeTracker } from "../terminalSequences.js";
 import type { DaemonMessage, SessionInfo } from "./ipc.js";
 
 export interface HostedClient {
@@ -271,10 +271,13 @@ export class HostedSession {
 
   /**
    * Desk keystrokes go straight to the agent. They are no signal for approvals: a card clears
-   * when its dialog leaves the screen, whoever answered it. Their time is kept for DESK_RACE_MS.
+   * when its dialog leaves the screen, whoever answered it. Their time is kept for DESK_RACE_MS,
+   * unless the chunk is only reports the desk terminal sends on its own (focus, mouse motion and
+   * wheel, query replies): opencode turns mouse tracking on, and a pointer resting over the desk
+   * must not keep refusing phone Approves. A click still counts: it can move the highlight.
    */
   deskWrite(data: string): void {
-    this.lastDeskWriteAt = this.now();
+    if (stripTerminalReports(data) !== "") this.lastDeskWriteAt = this.now();
     this.write(data);
   }
 

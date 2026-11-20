@@ -432,6 +432,58 @@ describe("HostedSession desk race (opencode)", () => {
     expect(writes).toEqual(["\u001b[C", "\u001b"]);
     session.kill();
   });
+
+  /** An opencode session showing its dialog with "Allow once" highlighted, at a fixed clock. */
+  async function allowOnceSession(id: string) {
+    const writes: string[] = [];
+    let dataCb: (c: string) => void = () => undefined;
+    const pty: PtySession = {
+      pid: 4246,
+      onData: (cb) => (dataCb = cb),
+      onExit: () => undefined,
+      write: (d) => writes.push(d),
+      resize: () => undefined,
+      kill: () => undefined,
+    };
+    const session = new HostedSession({
+      id, agent: "opencode", command: "opencode", args: [], cwd: "/", env: {}, cols: 120, rows: 40,
+      spawn: () => pty, now: () => 1000,
+    });
+    session.start();
+    dataCb(fixtureOutput("opencode-bash", 2));
+    await internals(session).screen.whenSettled(2000);
+    expect(session.pendingApproval!.complete).toBe(true);
+    return { session, writes };
+  }
+
+  // What the desk terminal sends on its own while opencode has mouse tracking and focus reports on.
+  it.each([
+    ["focus in and out", "\u001b[I\u001b[O"],
+    ["SGR mouse motion", "\u001b[<35;40;12M\u001b[<35;41;12M"],
+    ["SGR wheel", "\u001b[<64;40;12M\u001b[<65;40;12M"],
+    ["X10 mouse motion", "\u001b[MC(,"],
+    ["a cursor position report", "\u001b[12;40R"],
+    ["a DA1 reply", "\u001b[?62;22c"],
+  ])("a desk chunk of only terminal reports (%s) does not hold back a phone APPROVE", async (_name, chunk) => {
+    const { session, writes } = await allowOnceSession("s_race03");
+    session.deskWrite(chunk);
+    expect(session.answerApproval(session.pendingApproval!.id, "APPROVE")).toBe(true);
+    expect(writes).toEqual([chunk, "\r"]);
+    session.kill();
+  });
+
+  it.each([
+    ["an arrow key", "\u001b[C"],
+    ["an SGR mouse click", "\u001b[<0;40;12M\u001b[<0;40;12m"],
+    ["an X10 mouse click", "\u001b[M (,"],
+    ["a key after a focus report", "\u001b[Ia"],
+  ])("a desk chunk with real input (%s) holds back a phone APPROVE", async (_name, chunk) => {
+    const { session, writes } = await allowOnceSession("s_race04");
+    session.deskWrite(chunk);
+    expect(session.answerApproval(session.pendingApproval!.id, "APPROVE")).toBe(false);
+    expect(writes).toEqual([chunk]);
+    session.kill();
+  });
 });
 
 describe("HostedSession screen", () => {

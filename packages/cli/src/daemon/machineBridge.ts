@@ -173,10 +173,15 @@ export class MachineBridge {
       case "TERMINAL_RESIZE":
         session.remoteResize(event.payload.cols, event.payload.rows);
         return;
-      case "ANSWER_APPROVAL":
-        // A false return (stale id, or approve on an incomplete card) is ignored.
-        session.answerApproval(event.payload.approval_id, event.payload.decision);
+      case "ANSWER_APPROVAL": {
+        // Refused (stale id, approve on an incomplete card, screen not settled, desk race): nothing
+        // was written. The phone hid its card when it answered, so the dialog still pending is
+        // sent again at once rather than at the next state push.
+        if (session.answerApproval(event.payload.approval_id, event.payload.decision)) return;
+        const pending = session.pendingApproval;
+        if (pending) this.sendPending(session.id, pending);
         return;
+      }
       case "EXECUTE_AGENT_PROMPT": {
         // Metadata for the refusal only: never part of what is typed.
         const promptId = event.payload.prompt_id;
