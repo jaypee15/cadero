@@ -98,11 +98,78 @@ done
 `;
 }
 
-const AGENT_STUBS: Record<string, { dialog: string; approveHex: string }> = {
+/**
+ * A hand-written Claude folder-trust menu, drawn at spawn. Not a capture: it is only used to check
+ * that a menu with no card holds phone prompts back, a check that can only refuse, never approve.
+ */
+const TRUST_SCREEN = [
+  "\u001b[2J\u001b[H",
+  "─".repeat(80),
+  " Do you trust the files in this folder?",
+  "",
+  " Claude Code may read, write, or execute files contained in this directory.",
+  "",
+  " ❯ 1. Yes, proceed",
+  "   2. No, exit",
+  "",
+  " Enter to confirm · Esc to exit",
+].join("\r\n");
+
+/** Shows the trust menu at spawn and reports every byte it receives (none should arrive). */
+function trustStub(screenFile: string): string {
+  return `#!/bin/bash
+stty raw -echo
+cat "$(dirname "$0")/${screenFile}"
+while true; do
+  k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"
+  [[ -z "$k" ]] && exit 0
+  printf "key=[%s]\\r\\n" "$k"
+done
+`;
+}
+
+/**
+ * Like stubAgent, but "danger-later" acknowledges at once and draws the real Claude Bash dialog
+ * only after a few seconds, so the spec can close the phone first; the dialog's key is reported.
+ */
+function lateStub(dialogFile: string): string {
+  return `#!/bin/bash
+printf "STUB-READY\\n"
+while IFS= read -r line; do
+  if [[ "$line" == *"danger-later"* ]]; then
+    printf "LATER-ARMED\\n"
+    sleep 4
+    stty raw -echo
+    cat "$(dirname "$0")/${dialogFile}"
+    k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"
+    printf "\\033c"
+    stty sane
+    printf "key=[%s]\\n" "$k"
+  elif [[ "$line" == "size "* ]]; then
+    printf "SIZE[%s]:%s\\n" "\${line#size }" "$(stty size)"
+  else
+    printf "ECHO:%s\\n" "$line"
+  fi
+done
+`;
+}
+
+interface StubSession {
+  /** The --agent the CLI runs; the stub is installed under that name on this session's PATH. */
+  agent: string;
+  script: string;
+  /** Files the stub reads, next to it. */
+  files: Record<string, string>;
+}
+
+/** One legacy `cadero start --session` per entry, each with its own stub agent and pairing payload. */
+const STUB_SESSIONS: Record<string, StubSession> = {
   // Approve keys (hex): Claude "1", opencode Enter on "Allow once", Codex "y".
-  claude: { dialog: "claude-bash", approveHex: "31" },
-  opencode: { dialog: "opencode-bash", approveHex: "0d" },
-  codex: { dialog: "codex-command", approveHex: "79" },
+  claude: { agent: "claude", script: stubAgent("claude-bash.dialog", "31"), files: { "claude-bash.dialog": dialogBytes("claude-bash") } },
+  opencode: { agent: "opencode", script: stubAgent("opencode-bash.dialog", "0d"), files: { "opencode-bash.dialog": dialogBytes("opencode-bash") } },
+  codex: { agent: "codex", script: stubAgent("codex-command.dialog", "79"), files: { "codex-command.dialog": dialogBytes("codex-command") } },
+  trust: { agent: "claude", script: trustStub("trust.screen"), files: { "trust.screen": TRUST_SCREEN } },
+  late: { agent: "claude", script: lateStub("claude-bash.dialog"), files: { "claude-bash.dialog": dialogBytes("claude-bash") } },
 };
 
 export default async function globalSetup(): Promise<() => Promise<void>> {
@@ -117,14 +184,14 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const tempBase = mkdtempSync(join(tmpdir(), "cadero-e2e-"));
   const homeDir = join(tempBase, "home");
   const projectDir = join(tempBase, "project");
-  const stubDir = join(tempBase, "bin");
   mkdirSync(join(homeDir, ".cadero"), { recursive: true });
   mkdirSync(projectDir, { recursive: true });
-  mkdirSync(stubDir, { recursive: true });
   writeFileSync(join(homeDir, ".cadero", "credentials.json"), JSON.stringify({ githubToken: token }));
-  for (const [agent, { dialog, approveHex }] of Object.entries(AGENT_STUBS)) {
-    writeFileSync(join(stubDir, `${dialog}.dialog`), dialogBytes(dialog));
-    writeFileSync(join(stubDir, agent), stubAgent(`${dialog}.dialog`, approveHex), { mode: 0o755 });
+  for (const [name, { agent, script, files }] of Object.entries(STUB_SESSIONS)) {
+    const stubDir = join(tempBase, "bin", name);
+    mkdirSync(stubDir, { recursive: true });
+    for (const [file, bytes] of Object.entries(files)) writeFileSync(join(stubDir, file), bytes);
+    writeFileSync(join(stubDir, agent), script, { mode: 0o755 });
   }
 
   const redis = new Redis("redis://127.0.0.1:6379", { maxRetriesPerRequest: 3 });
@@ -180,12 +247,11 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       }, 50);
     });
 
-    // One CLI session per agent; each pairs to its own room with its own
+    // One CLI session per stub; each pairs to its own room with its own
     // session key, so every agent's intercept flow is exercised E2E.
     const payloads: Record<string, string> = {};
-    for (const agent of Object.keys(AGENT_STUBS)) {
-      const logBuffer: string[] = [];
-      cliLogBuffers[agent] = cliLogBuffers[agent] ?? [];
+    for (const [name, { agent }] of Object.entries(STUB_SESSIONS)) {
+      cliLogBuffers[name] = cliLogBuffers[name] ?? [];
       const cliPty = pty.spawn(
         process.execPath,
         [cliMain, "start", "--session", "--agent", agent, "--relay-url", RELAY_URL],
@@ -197,7 +263,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
           env: {
             ...process.env,
             HOME: homeDir,
-            PATH: `${stubDir}:${process.env.PATH ?? ""}`,
+            PATH: `${join(tempBase, "bin", name)}:${process.env.PATH ?? ""}`,
             CADERO_GITHUB_CLIENT_ID: "unused",
           } as { [key: string]: string },
         },
@@ -206,12 +272,12 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       let payload: string | undefined;
       let cliExit: string | undefined;
       cliPty.onData((chunk) => {
-        cliLogBuffers[agent].push(chunk);
+        cliLogBuffers[name].push(chunk);
         if (!payload) {
           // Only accept the payload once its line is COMPLETE (the CLI prints
           // it with a trailing CRLF): a PTY chunk boundary can split the line,
           // and a truncated capture fails validation downstream.
-          const hit = cliLogBuffers[agent].join("").match(PAYLOAD_PATTERN);
+          const hit = cliLogBuffers[name].join("").match(PAYLOAD_PATTERN);
           if (hit) payload = hit[0].replace(/[\r\n]+$/, "");
         }
       });
@@ -223,13 +289,13 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
         () => {
           if (cliExit !== undefined) {
             throw new Error(
-              `${cliExit} before pairing payload.\n--- stream (redacted) ---\n${redact(cliLogBuffers[agent].join(""))}`,
+              `${cliExit} before pairing payload.\n--- stream (redacted) ---\n${redact(cliLogBuffers[name].join(""))}`,
             );
           }
           return payload !== undefined;
         },
-        `the ${agent} pairing payload`,
-        () => cliLogBuffers[agent].join(""),
+        `the ${name} pairing payload`,
+        () => cliLogBuffers[name].join(""),
       );
 
       try {
@@ -245,16 +311,16 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
         () => {
           if (cliExit !== undefined) {
             throw new Error(
-              `${cliExit} before agent session start.\n--- stream (redacted) ---\n${redact(cliLogBuffers[agent].join(""))}`,
+              `${cliExit} before agent session start.\n--- stream (redacted) ---\n${redact(cliLogBuffers[name].join(""))}`,
             );
           }
-          return new RegExp(`agent '${agent}' running`).test(cliLogBuffers[agent].join(""));
+          return new RegExp(`agent '${agent}' running`).test(cliLogBuffers[name].join(""));
         },
-        `the ${agent} agent session start`,
-        () => cliLogBuffers[agent].join(""),
+        `the ${name} agent session start`,
+        () => cliLogBuffers[name].join(""),
       );
 
-      payloads[agent] = payload as string;
+      payloads[name] = payload as string;
     }
 
     if (process.env.CADERO_E2E_DEBUG) {
@@ -266,6 +332,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     process.env.CADERO_E2E_PAYLOAD = payloads.claude;
     process.env.CADERO_E2E_PAYLOAD_OPENCODE = payloads.opencode;
     process.env.CADERO_E2E_PAYLOAD_CODEX = payloads.codex;
+    process.env.CADERO_E2E_PAYLOAD_TRUST = payloads.trust;
+    process.env.CADERO_E2E_PAYLOAD_LATE = payloads.late;
 
     return teardown;
   } catch (err) {

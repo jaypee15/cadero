@@ -9,8 +9,10 @@ import { expect, test, type Page } from "@playwright/test";
 const E2E_TOKEN = process.env.CADERO_E2E_TOKEN as string;
 const PAYLOAD = process.env.CADERO_E2E_PAYLOAD as string;
 
-async function pair(page: Page, payload: string = PAYLOAD): Promise<void> {
+async function pair(page: Page, payload: string = PAYLOAD, css?: string): Promise<void> {
   await page.goto(`/app?token-not-used#token=${E2E_TOKEN}`);
+  // Applied before the terminal exists, so its very first fit (and the size it sends) obeys it.
+  if (css) await page.addStyleTag({ content: css });
   // Manual paste lives behind the Advanced disclosure.
   await page.getByRole("button", { name: /advanced.*paste the pairing payload/i }).click();
   await page.getByPlaceholder(/paste the pairing payload/i).fill(payload);
@@ -168,4 +170,58 @@ test("codex: a real command dialog surfaces on the phone and approves", async ({
   await page.waitForTimeout(2500);
   await sendPrompt(page, "hello codex");
   await expectTerminalText(page, "ECHO:hello codex", 30000);
+});
+
+const PAYLOAD_TRUST = process.env.CADERO_E2E_PAYLOAD_TRUST as string;
+
+test("a trust menu at agent spawn holds the phone's prompt back and raises no card", async ({ page }) => {
+  await pair(page, PAYLOAD_TRUST);
+  // The menu was drawn before the phone joined; catch-up shows it.
+  await expectTerminalText(page, "Do you trust the files in this folder?", 30000);
+  await sendPrompt(page, "hello");
+  // The prompt waits up to 1s for the screen to settle, then is dropped; the stub prints
+  // key=[..] for any byte that reaches it.
+  await page.waitForTimeout(3500);
+  expect(await terminalText(page)).not.toContain("key=[");
+  await expect(page.getByRole("button", { name: /approve/i })).toHaveCount(0);
+});
+
+const PAYLOAD_LATE = process.env.CADERO_E2E_PAYLOAD_LATE as string;
+
+test("a phone that joins after the dialog is up still gets the card and approves it", async ({ browser }) => {
+  // First phone: size the agent's PTY to the capture's 120x40, then arm the dialog and leave.
+  const first = await browser.newContext();
+  const page = await first.newPage();
+  await pair(page, PAYLOAD_LATE);
+  await sizeTerminalForDialogs(page);
+  const fitted = await page.evaluate(() => {
+    const host = document.querySelector<HTMLElement>(".xterm")!.parentElement!;
+    return { width: host.style.width, height: host.style.height, screen: document.querySelector(".xterm-screen")!.getBoundingClientRect().width };
+  });
+  await sendPrompt(page, "danger-later");
+  await expectTerminalText(page, "LATER-ARMED", 30000);
+  await first.close();
+  // The stub draws the real Claude Bash dialog 4s after arming: the card is raised with no phone
+  // in the room, and the relay replays nothing.
+  await new Promise((r) => setTimeout(r, 6000));
+
+  // The late phone fits 120x40 from its first resize, so the dialog on the CLI's screen is
+  // unchanged and only the CLI's periodic re-send can bring the card.
+  const second = await browser.newContext();
+  const late = await second.newPage();
+  const css = `div:has(> .xterm) { flex: none !important; max-width: none !important; max-height: none !important; width: ${fitted.width} !important; height: ${fitted.height} !important; }`;
+  await pair(late, PAYLOAD_LATE, css);
+  await expect(async () => {
+    const dims = await late.evaluate(() => ({
+      rows: document.querySelector(".xterm-rows")?.children.length,
+      screen: document.querySelector(".xterm-screen")?.getBoundingClientRect().width,
+    }));
+    expect(dims).toEqual({ rows: 40, screen: fitted.screen });
+  }).toPass({ timeout: 15000 });
+  await expect(late.getByRole("button", { name: /approve/i })).toBeVisible({ timeout: 30000 });
+  await expect(late.locator("pre").filter({ hasText: "touch spike.txt" })).toBeVisible();
+  await late.getByRole("button", { name: /approve/i }).click();
+  // Claude's approve key "1".
+  await expectTerminalText(late, "key=[31]", 30000);
+  await second.close();
 });
