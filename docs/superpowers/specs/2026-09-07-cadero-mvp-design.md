@@ -74,7 +74,10 @@ invoking directory). Stdout chunks pass through the intercept engine:
 - Prompt signature match (Claude confirmation text, OpenCode waiting
   markers): pause forwarding of that chunk, emit `INTERCEPT_REQUIRED`.
 - Safelist hit (command matches an entry in local `.caderorc`): write the
-  approval directly into the pty and never notify mobile.
+  approval directly into the pty and never notify mobile. *(Removed since:
+  nothing is approved automatically, `.caderorc` is no longer read, and
+  dialogs are detected on a rendered screen — see the 2026-10-08
+  machine-daemon spec.)*
 
 Security invariant: the daemon never executes raw shell from the network. The
 only writes into the pty are prompt text from `EXECUTE_AGENT_PROMPT` and

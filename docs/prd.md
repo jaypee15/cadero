@@ -28,8 +28,8 @@ The local component runs inside the user's terminal, interfacing with the local 
 
 * Outbound WebSocket Client: Initiates an encrypted outbound connection (wss://) to the Cloud Relay. This eliminates the need for users to configure home router port forwarding or firewalls.
 * Dynamic Process Management (node-pty): Spawns terminal processes for native agents (claude, opencode) via pseudo-terminals to preserve text formatting and interactive workflows.
-* Local Intercept Engine: Parses incoming tool streams. When an agent requests a confirmation (e.g., Execute command? (y/n)), the CLI pauses the stream and dispatches a standard schema structured event to the cloud room.
-* Command Safelist Config: Reads a local .caderorc configuration file allowing users to define safe commands (e.g., npm test, git status) that can bypass explicit mobile confirmation.
+* Local Intercept Engine: Renders the agent's output on a headless virtual screen sized like its terminal. When an agent's permission dialog is on that screen, the CLI sends it to the phone as a card; Approve is offered only while the whole dialog is on the card, and an answer is written only if the same dialog is still on screen.
+* No auto-approval: every dialog is answered on the phone or at the desk. (Earlier versions read a `.caderorc` safelist of commands that skipped the phone; it was removed and is no longer read.)
 
 ## 3.2 Cadero Cloud Relay (The Router)
 A thin orchestration layer designed for multi-tenancy and data isolation.

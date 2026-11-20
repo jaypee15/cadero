@@ -44,10 +44,8 @@ The CLI acts as a pass-through layer, analyzing chunks of data from stdout for k
         └──────────────────┘   └──────────────────┘
 
 
-* Intercept Rule Definitions:
-* Claude Code Intercept: Catches sequence patterns resembling confirmation text or key blocks requiring manual overrides (e.g., Execute tool? [y/N], Press Enter to continue).
-   * OpenCode Intercept: Catches continuous processing cycles matching waiting parameters.
-* Safe-Command Verification: A local validation matrix matches incoming calls with entries in .caderorc. If a tool triggers a system command mapped inside the user's local configuration file, the engine skips mobile confirmation entirely and safely triggers ptyProcess.write('y\n').
+* Intercept Rule Definitions: approvals come from screen detection. The PTY output is rendered on a headless xterm screen sized like the PTY, and per-agent rules (Claude Code, Codex, opencode) read the permission dialog from the visible rows: its card text, headline, approve key, and whether it is complete enough to approve. Menus with no card (folder trust, plan mode, "Press enter to continue") only hold phone prompts back.
+* No auto-approval: nothing skips the phone or the desk. (The earlier `.caderorc` safe-command list, which wrote approvals without asking, was removed and is no longer read.)
 
 ------------------------------
 ## 2. Cloud Relay Layer (@cadero/relay)
