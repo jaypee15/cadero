@@ -3,7 +3,7 @@
 Control your local AI coding agents (Claude Code, OpenCode, Codex) from your
 phone. Cadero runs a daemon next to your agents, routes encrypted frames
 through a thin relay, and renders the live terminal in a mobile PWA with
-approve/deny controls for every action the agent wants to take.
+approve/deny controls for the agent's permission dialogs.
 
 ## Security model
 
@@ -79,18 +79,40 @@ single-session QR flow; it is deprecated and will be removed.
 
 ### Approvals from the phone
 
-- A card reaches the phone only when the agent itself asks: Cadero reads the
-  agent's own permission dialog off the screen. An agent configured to
-  approve on its own (for example Claude Code with `defaultMode: "auto"`, or
-  Codex with `approvals_reviewer = "auto_review"`) never shows a dialog, so
-  the phone never shows a card. Cadero does not change those settings.
-- Approve appears only when the card provably shows the whole dialog
-  (Claude's Bash dialog, Codex's command dialog). Claude file edits
-  (create/edit/write/delete) and every opencode approval are Deny-only from
-  the phone for now: their cards cannot show the full diff or which option
-  Enter would pick. Answer those at your desk, or tap View terminal.
+Cadero reads the agent's own permission dialog off its screen (a virtual
+terminal the same size as yours) and shows it on the phone as a card: the
+dialog's rows as you see them, from its header down to the approve option.
+
+- Approvable from the phone today, when the whole dialog is on screen:
+  - Claude Code: Bash command, Create file (Write) and Edit file dialogs.
+  - Codex: "Would you like to run the following command?" dialogs.
+  - opencode: shell and Edit permission dialogs, while "Allow once" is the
+    highlighted option.
+- Deny-only (the card shows, Approve does not): opencode panels that scroll,
+  opencode permission kinds other than shell and Edit, content the agent
+  collapsed or cut off, a highlight moved away from option 1 / "Allow
+  once" at the desk, a dialog too long for the card, and any screen where
+  other text imitates a dialog header, question or option.
+- No card at all: any dialog the screen rules do not recognise, such as an
+  agent's "do you trust this folder" screen or Claude's delete-file dialog.
+  Answer those at your desk.
+- Approve is checked again when you tap it: the key is written only if the
+  same dialog is still on screen and still complete. If it changed or was
+  answered at the desk, nothing is written.
+- Agents set to approve on their own never show a card: Cadero only sees a
+  dialog the agent draws. An agent configured to approve by itself (for
+  example Claude Code with `defaultMode: "auto"`, or Codex with
+  `approvals_reviewer = "auto_review"`) shows none. Cadero does not change
+  those settings.
+- In daemon sessions, phone prompts are not typed while an approval is
+  open, just after one closes, or while the agent's screen is still drawing:
+  the first key of a prompt could answer a dialog. The phone says why and
+  keeps your text.
 - Nothing is approved automatically: `.caderorc` `safeCommands` is no longer
   read.
+- `cadero start --session` (deprecated) still works for now and reads
+  dialogs off the screen the same way; its cards are Deny-only on the phone
+  whenever the dialog is not complete.
 
 ## Configuration
 
