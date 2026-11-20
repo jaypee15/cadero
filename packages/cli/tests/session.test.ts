@@ -798,4 +798,37 @@ describe("AgentSession phone prompts", () => {
     expect(socket.joined()).toContain("got:[first][second]");
     session.stop();
   }, 10000);
+
+  it("keeps at most 4 prompts in line and drops the rest without a word", async () => {
+    const socket = new FakeSocket();
+    const reader = `stty sane; while read -r line; do printf 'prompted:[%s]\\n' "$line"; done`;
+    const session = dialogSession("claude", reader, socket);
+    session.start();
+    await pause(300);
+    const screen = internals(session).screen;
+    // No prompt's wait ends until the test releases it.
+    const releases: Array<(settled: boolean) => void> = [];
+    screen.whenSettled = () => new Promise<boolean>((resolve) => releases.push(resolve));
+    const sentBefore = socket.sent.length;
+    for (const text of ["p1", "p2", "p3", "p4", "p5", "p6"]) prompt(socket, text);
+    for (const n of [1, 2, 3, 4]) {
+      await socket.until(() => releases.length > 0);
+      await socket.until(() => screen.settled());
+      releases.shift()!(true);
+      await socket.until(() => socket.joined().includes(`prompted:[p${n}]`));
+    }
+    await pause(100);
+    expect(releases).toEqual([]);
+    expect(socket.joined()).not.toContain("prompted:[p5]");
+    expect(socket.joined()).not.toContain("prompted:[p6]");
+    // The legacy protocol has no refusal event: only terminal output went to the phone.
+    expect(socket.sent.slice(sentBefore).every((e) => e.event === "TERMINAL_DATA")).toBe(true);
+    // The line drained: a new prompt is accepted again.
+    prompt(socket, "p7");
+    await socket.until(() => releases.length > 0);
+    await socket.until(() => screen.settled());
+    releases.shift()!(true);
+    await socket.until(() => socket.joined().includes("prompted:[p7]"));
+    session.stop();
+  }, 10000);
 });

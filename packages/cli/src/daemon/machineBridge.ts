@@ -1,8 +1,8 @@
 import { basename } from "node:path";
-import type { PromptRefused, WireEvent } from "@cadero/protocol";
+import type { WireEvent } from "@cadero/protocol";
 import type { HostedClient, HostedSession } from "./hostedSession.js";
 import type { PendingApproval } from "./approvals.js";
-import { PROMPT_HOLD_MS, PROMPT_QUEUE_MAX, PROMPT_SETTLE_MS, sanitizePrompt } from "./promptText.js";
+import { PromptGate, type PromptRefusalReason } from "./promptGate.js";
 import type { DaemonChange } from "./server.js";
 
 export interface BridgeSocket {
@@ -11,8 +11,6 @@ export interface BridgeSocket {
   close(): Promise<void>;
   onEvent(handler: (event: WireEvent) => void): void;
 }
-
-type RefusalReason = PromptRefused["payload"]["reason"];
 
 export interface SessionSource {
   listSessions(): HostedSession[];
@@ -37,10 +35,8 @@ export class MachineBridge {
   private readonly observers = new Map<string, HostedClient>();
   private stopped = false;
   private readonly clearedAt = new Map<string, number>();
-  /** Per session, the last prompt in line: prompts are delivered one at a time, in arrival order. */
-  private readonly promptQueue = new Map<string, Promise<void>>();
-  /** Per session, how many prompts are in line, the one being delivered included. */
-  private readonly promptsInLine = new Map<string, number>();
+  /** Per session, the gate its phone prompts pass through. */
+  private readonly promptGates = new Map<string, PromptGate>();
 
   constructor(opts: MachineBridgeOptions) {
     this.opts = opts;
@@ -84,8 +80,9 @@ export class MachineBridge {
       this.observers.delete(change.id);
       // Session ids are never reused; the hold timestamp would only pile up.
       this.clearedAt.delete(change.id);
-      this.promptQueue.delete(change.id);
-      this.promptsInLine.delete(change.id);
+      // Prompts still waiting are dropped silently: SESSION_ENDED says it all.
+      this.promptGates.get(change.id)?.close();
+      this.promptGates.delete(change.id);
     }
     this.sendState();
   }
@@ -183,27 +180,7 @@ export class MachineBridge {
       case "EXECUTE_AGENT_PROMPT": {
         // Metadata for the refusal only: never part of what is typed.
         const promptId = event.payload.prompt_id;
-        // At most PROMPT_QUEUE_MAX (4) in line, the one being delivered included: each can wait
-        // up to the settle timeout, and an unbounded line would type prompts long after the
-        // user stopped expecting them.
-        const inLine = this.promptsInLine.get(session.id) ?? 0;
-        if (inLine >= PROMPT_QUEUE_MAX) {
-          this.refusePrompt(session.id, "queue-full", promptId);
-          return;
-        }
-        this.promptsInLine.set(session.id, inLine + 1);
-        const text = sanitizePrompt(event.payload.prompt);
-        const previous = this.promptQueue.get(session.id) ?? Promise.resolve();
-        const next = previous.then(() => this.deliverPrompt(session, text, promptId));
-        this.promptQueue.set(session.id, next);
-        void next.finally(() => {
-          if (this.promptQueue.get(session.id) === next) this.promptQueue.delete(session.id);
-          // An ended session's count is already gone; never recreate it.
-          const count = this.promptsInLine.get(session.id);
-          if (count === undefined) return;
-          if (count <= 1) this.promptsInLine.delete(session.id);
-          else this.promptsInLine.set(session.id, count - 1);
-        });
+        this.promptGate(session).submit(event.payload.prompt, (reason) => this.refusePrompt(session.id, reason, promptId));
         return;
       }
       default:
@@ -211,44 +188,28 @@ export class MachineBridge {
     }
   }
 
-  /**
-   * Writes a phone prompt only onto a screen that shows everything the agent printed, and only if
-   * no dialog is there: its first character could answer one (Claude "1", Codex "y"). Delivered
-   * but unparsed output may be a dialog the desk already shows, so the prompt first waits for
-   * the screen to settle. A dropped prompt is reported to the phone, which keeps the text.
-   * Never rejects.
-   */
-  private async deliverPrompt(session: HostedSession, text: string, promptId: string | undefined): Promise<void> {
-    try {
-      const settled = await session.whenSettled(PROMPT_SETTLE_MS);
-      // The session ended while this prompt waited (its count is gone): SESSION_ENDED says it all.
-      if (this.stopped || !this.promptsInLine.has(session.id)) return;
-      // Re-checked in the same turn as the write: nothing can arrive in between.
-      const refusal = settled ? this.promptRefusal(session) : "screen-busy";
-      if (refusal) {
-        this.refusePrompt(session.id, refusal, promptId);
-        return;
-      }
-      // Same write as `cadero start`: prompt text into the agent's input, then Enter.
-      session.write(`${text}\r`);
-    } catch {
-      // A closed PTY: the agent is gone.
+  private promptGate(session: HostedSession): PromptGate {
+    let gate = this.promptGates.get(session.id);
+    if (!gate) {
+      gate = new PromptGate(
+        {
+          ended: () => this.stopped,
+          whenSettled: (ms) => session.whenSettled(ms),
+          settled: () => session.settled,
+          // dialogOnScreen fails closed and includes menus with no card.
+          dialogOrPending: () => session.dialogOnScreen || session.pendingApproval !== undefined,
+          clearedAt: () => this.clearedAt.get(session.id) ?? -Infinity,
+          write: (data) => session.write(data),
+        },
+        { now: this.opts.now },
+      );
+      this.promptGates.set(session.id, gate);
     }
-  }
-
-  /** Why a prompt may not be written now, or undefined when it may. */
-  private promptRefusal(session: HostedSession): RefusalReason | undefined {
-    if (!session.settled) return "screen-busy";
-    // A prompt typed into an open dialog would answer it. The screen is the primary gate: a
-    // dialog can be drawn with no card (answered but not yet repainted, or redrawn unseen).
-    if (session.dialogOnScreen || session.pendingApproval) return "approval-pending";
-    // Right after a dialog closes, a prompt's Enter or digit could answer the next one.
-    const sinceCleared = (this.opts.now ?? Date.now)() - (this.clearedAt.get(session.id) ?? -Infinity);
-    return sinceCleared >= PROMPT_HOLD_MS ? undefined : "approval-just-cleared";
+    return gate;
   }
 
   /** Echoes the prompt's id so the phone that sent it, and only that one, puts its text back. */
-  private refusePrompt(sessionId: string, reason: RefusalReason, promptId: string | undefined): void {
+  private refusePrompt(sessionId: string, reason: PromptRefusalReason, promptId: string | undefined): void {
     this.trySend({
       event: "PROMPT_REFUSED",
       meta: { session_id: sessionId },

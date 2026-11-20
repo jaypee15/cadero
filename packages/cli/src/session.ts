@@ -2,7 +2,7 @@ import type { WireEvent } from "@cadero/protocol";
 import { createPtySession, type PtySession } from "./pty.js";
 import type { AgentName } from "./agents.js";
 import { ApprovalWatcher, type ApprovalOutcome, type PendingApproval } from "./daemon/approvals.js";
-import { PROMPT_HOLD_MS, PROMPT_SETTLE_MS, sanitizePrompt } from "./daemon/promptText.js";
+import { PromptGate } from "./daemon/promptGate.js";
 import { feedScreen, ScreenModel } from "./daemon/screen.js";
 
 /** Spec §6: an intercept with no mobile response is denied after 15 minutes. */
@@ -69,11 +69,21 @@ export class AgentSession {
   private timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   private reemitTimer: ReturnType<typeof setInterval> | undefined;
   private scrollback = "";
-  /** The last phone prompt in line: prompts are delivered one at a time, in arrival order. */
-  private promptQueue: Promise<void> = Promise.resolve();
+  /** Phone prompts, under the same rules as the daemon's sessions. */
+  private readonly prompts: PromptGate;
 
   constructor(opts: AgentSessionOptions) {
     this.opts = opts;
+    this.prompts = new PromptGate({
+      ended: () => this.exited || !this.pty,
+      // No screen yet: nothing can be known about it, so the prompt waits out the timeout and is dropped.
+      whenSettled: (ms) => this.screen?.whenSettled(ms) ?? Promise.resolve(false),
+      settled: () => this.screen?.settled() ?? false,
+      // No watcher: nothing can be known about the screen, so it counts as a dialog.
+      dialogOrPending: () => this.pending !== undefined || (this.watcher?.dialogOnScreen() ?? true),
+      clearedAt: () => this.clearedAt,
+      write: (data) => this.pty?.write(data),
+    });
   }
 
   start(): void {
@@ -202,32 +212,8 @@ export class AgentSession {
       return;
     }
     if (event.event === "EXECUTE_AGENT_PROMPT") {
-      // Prompt text, never keystrokes (newlines, Esc, Ctrl-C are dropped).
-      const text = sanitizePrompt(event.payload.prompt);
-      this.promptQueue = this.promptQueue.then(() => this.deliverPrompt(text));
-    }
-  }
-
-  /**
-   * Writes a phone prompt only onto a screen that shows everything the agent printed, and only if
-   * no dialog is there: its first character could answer one (Claude "1", Codex "y"). Delivered
-   * but unparsed output may be a dialog the operator already sees, so the prompt first waits for
-   * the screen to settle; a prompt that cannot be delivered safely is dropped. Never rejects.
-   */
-  private async deliverPrompt(text: string): Promise<void> {
-    try {
-      const screen = this.screen;
-      if (!screen || !(await screen.whenSettled(PROMPT_SETTLE_MS))) return;
-      // Re-checked in the same turn as the write: nothing can arrive in between.
-      if (this.exited || !screen.settled() || this.pending) return;
-      // Right after a dialog closes, the prompt's Enter or digit could answer the next one.
-      if (Date.now() - this.clearedAt < PROMPT_HOLD_MS) return;
-      // The screen is the primary gate: a dialog can be drawn with no intercept pending (answered
-      // but not yet repainted). An analysis failure counts as a dialog.
-      if (this.watcher?.dialogOnScreen() ?? true) return;
-      this.pty?.write(`${text}\r`);
-    } catch {
-      // A closed PTY or a failed analysis: the prompt is dropped.
+      // The legacy protocol has no refusal event: a prompt that cannot be written is dropped.
+      this.prompts.submit(event.payload.prompt);
     }
   }
 
