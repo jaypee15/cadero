@@ -128,9 +128,14 @@ done
 `;
 }
 
+/** Created by the late stub, next to itself, once its dialog is drawn. */
+const LATE_DRAWN_MARKER = "dialog-drawn";
+
 /**
  * Like stubAgent, but "danger-later" acknowledges at once and draws the real Claude Bash dialog
  * only after a few seconds, so the spec can close the phone first; the dialog's key is reported.
+ * Once the dialog's bytes are written to the PTY it creates LATE_DRAWN_MARKER next to itself, so
+ * the spec opens the late phone only after the CLI has the dialog on its screen.
  */
 function lateStub(dialogFile: string): string {
   return `#!/bin/bash
@@ -141,6 +146,7 @@ while IFS= read -r line; do
     sleep 4
     stty raw -echo
     cat "$(dirname "$0")/${dialogFile}"
+    touch "$(dirname "$0")/${LATE_DRAWN_MARKER}"
     k="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')"
     printf "\\033c"
     stty sane
@@ -334,6 +340,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     process.env.CADERO_E2E_PAYLOAD_CODEX = payloads.codex;
     process.env.CADERO_E2E_PAYLOAD_TRUST = payloads.trust;
     process.env.CADERO_E2E_PAYLOAD_LATE = payloads.late;
+    process.env.CADERO_E2E_LATE_DRAWN = join(tempBase, "bin", "late", LATE_DRAWN_MARKER);
 
     return teardown;
   } catch (err) {

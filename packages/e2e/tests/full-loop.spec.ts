@@ -4,6 +4,7 @@
 // The CLI sessions (and their line-oriented stub agents, which print real
 // agent dialog captures) come from global setup; tests run serially and in
 // order (workers: 1).
+import { existsSync, rmSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 
 const E2E_TOKEN = process.env.CADERO_E2E_TOKEN as string;
@@ -187,6 +188,8 @@ test("a trust menu at agent spawn holds the phone's prompt back and raises no ca
 });
 
 const PAYLOAD_LATE = process.env.CADERO_E2E_PAYLOAD_LATE as string;
+/** Created by the late stub once the dialog's bytes are on its PTY. */
+const LATE_DRAWN = process.env.CADERO_E2E_LATE_DRAWN as string;
 
 test("a phone that joins after the dialog is up still gets the card and approves it", async ({ browser }) => {
   // First phone: size the agent's PTY to the capture's 120x40, then arm the dialog and leave.
@@ -198,12 +201,17 @@ test("a phone that joins after the dialog is up still gets the card and approves
     const host = document.querySelector<HTMLElement>(".xterm")!.parentElement!;
     return { width: host.style.width, height: host.style.height, screen: document.querySelector(".xterm-screen")!.getBoundingClientRect().width };
   });
+  // A retry runs against the same stub: only a marker from this attempt's dialog counts.
+  rmSync(LATE_DRAWN, { force: true });
   await sendPrompt(page, "danger-later");
   await expectTerminalText(page, "LATER-ARMED", 30000);
   await first.close();
   // The stub draws the real Claude Bash dialog 4s after arming: the card is raised with no phone
-  // in the room, and the relay replays nothing.
-  await new Promise((r) => setTimeout(r, 6000));
+  // in the room, and the relay replays nothing. Wait until the dialog is on the CLI's PTY, then
+  // give the CLI a moment to render and raise it, so the late phone cannot be in the room when
+  // the card is first sent: without the CLI's re-send it never sees one.
+  await expect.poll(() => existsSync(LATE_DRAWN), { timeout: 30000 }).toBe(true);
+  await new Promise((r) => setTimeout(r, 1000));
 
   // The late phone fits 120x40 from its first resize, so the dialog on the CLI's screen is
   // unchanged and only the CLI's periodic re-send can bring the card.
