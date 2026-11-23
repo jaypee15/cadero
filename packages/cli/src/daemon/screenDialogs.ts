@@ -96,12 +96,19 @@ function rowsMatching(rows: Row[], re: RegExp): number[] {
  * like one (`like`) sits below it. Such a row makes the dialog Deny-only rather than hiding it:
  * the desk still shows a dialog, and a wrapped option or model text can look like an option.
  * Rows above the chosen one are never the dialog's option; a look-alike there is a duplicate.
+ * A look-alike that heads a highlighted selection menu is the agent's own menu (folder trust,
+ * plan exit…) under model text imitating a dialog: no option is returned, so no card is raised,
+ * and selectionOnScreen still holds phone prompts back.
  */
 function bottomOption(rows: Row[], like: RegExp, strict: RegExp): { option: number; reasons: string[] } {
+  const menuRows = rows.map((row) => selectionRow(row.raw));
   let below = false;
   for (let r = rows.length - 1; r >= 0; r--) {
     if (strict.test(rows[r].text)) return { option: r, reasons: below ? [REASON.optionBelow] : [] };
-    if (like.test(rows[r].text)) below = true;
+    if (like.test(rows[r].text)) {
+      if (menuAt(menuRows, r)) return { option: -1, reasons: [] };
+      below = true;
+    }
   }
   return { option: -1, reasons: [] };
 }
@@ -401,12 +408,18 @@ const ENTER_FOOTER = /\b(?:enter to (?:confirm|continue|select)|press enter|esc 
  * never approves: it only blocks phone prompts. True on every frame of the captured dialogs.
  */
 export function selectionOnScreen(screen: ScreenSnapshot): boolean {
-  const rows = screen.lines.map((line) => line.replace(/^[\s┃│]+/, "").trim());
-  return rows.some(
-    (row, i) =>
-      ENTER_FOOTER.test(row) ||
-      (SELECTION_CURSOR.test(row) && rows.slice(i + 1, i + 1 + SELECTION_REACH).some((next) => SELECTION_NEXT.test(next))),
-  );
+  const rows = screen.lines.map(selectionRow);
+  return rows.some((row, i) => ENTER_FOOTER.test(row) || menuAt(rows, i));
+}
+
+/** A screen line as the selection rules read it: gutters and indentation dropped. */
+function selectionRow(line: string): string {
+  return line.replace(/^[\s┃│]+/, "").trim();
+}
+
+/** Whether row `i` (of `selectionRow`s) is a highlighted option followed by another option. */
+function menuAt(rows: string[], i: number): boolean {
+  return SELECTION_CURSOR.test(rows[i]) && rows.slice(i + 1, i + 1 + SELECTION_REACH).some((next) => SELECTION_NEXT.test(next));
 }
 
 /**

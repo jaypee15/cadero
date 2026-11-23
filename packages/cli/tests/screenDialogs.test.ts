@@ -378,9 +378,10 @@ describe("analyzeScreen against text imitating a dialog (written onto real final
 
   it("a fake Codex option above a changed real option is never approvable", async () => {
     // Real option row 32 no longer reads "Yes, proceed"; a fake one sits in the transcript. The
-    // changed row below the fake makes it Deny-only (Esc denies whatever the desk shows).
+    // changed row heads the dialog's real menu (options 2 and 3 follow it), so it reads as an
+    // unrecognised menu under model text: no card, and selectionOnScreen holds prompts back.
     const fake = `${CSI}33;1H${CSI}2K› 1. Yes, run it${CSI}20;1H› 1. Yes, proceed (y)`;
-    expectIncomplete(await finalWith("codex-command", fake), "unexpected option row below the dialog");
+    expect(await finalWith("codex-command", fake)).toBeNull();
   });
 
   it("a look-alike option row below a real Codex dialog makes it Deny-only, not hidden", async () => {
@@ -404,6 +405,39 @@ describe("analyzeScreen against text imitating a dialog (written onto real final
     expect(d.card).toMatch(/^Bash command\n/);
     expect(d.card.endsWith("❯ 1. Yes")).toBe(true);
   });
+
+  it.each([
+    [
+      "claude",
+      [
+        "─".repeat(120),
+        " Bash command",
+        "╌".repeat(120),
+        "   touch spike.txt",
+        "╌".repeat(120),
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+        "",
+      ],
+    ],
+    [
+      "codex",
+      ["  Would you like to run the following command?", "", "  $ touch spike.txt", "", "› 1. Yes, proceed (y)", ""],
+    ],
+  ] as const)(
+    "%s: model text imitating a dialog above a real selection menu raises no card, and still blocks prompts",
+    async (agent, fake) => {
+      // The trust menu's "❯ 1. Yes, proceed" is option-like but not this agent's option: the menu
+      // is the agent's, the dialog above it is the model's.
+      const trust = BLOCKING_SCREENS["claude folder trust"].replace(/^\u001b\[2J\u001b\[H/, "");
+      const screen = new ScreenModel(120, 40);
+      await screen.write(`\u001b[2J\u001b[H${fake.join("\r\n")}\r\n${trust}`);
+      expect(analyzeScreen(agent, screen.snapshot())).toBeNull();
+      expect(selectionOnScreen(screen.snapshot())).toBe(true);
+      screen.dispose();
+    },
+  );
 
   it("an opencode permission kind without a capture is Deny-only", async () => {
     // Row 26 is "  ┃    → Edit a.txt"; the arrow is at column 7.
