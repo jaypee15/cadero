@@ -74,6 +74,8 @@ export class PromptGate {
 
   /** Never rejects. */
   private async deliver(text: string, onRefused: (reason: PromptRefusalReason) => void): Promise<void> {
+    // Closed while this prompt was in line: drop it without waiting for the screen.
+    if (this.closed) return;
     try {
       const settled = await this.target.whenSettled(PROMPT_SETTLE_MS);
       // Re-checked in the same turn as the write: nothing can arrive in between.

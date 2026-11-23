@@ -122,6 +122,8 @@ export class AgentSession {
   }
 
   stop(): void {
+    // Prompts still in line are dropped now rather than each waiting out the settle timeout.
+    this.prompts.close();
     this.watcher?.end();
     this.clearInterceptTimers();
     this.pending = undefined;
@@ -220,7 +222,8 @@ export class AgentSession {
   private async handleExit(code: number): Promise<void> {
     if (this.exited) return;
     this.exited = true;
-    // Nothing on the agent's screen can be answered any more.
+    // Nothing on the agent's screen can be answered any more, and no prompt can be typed.
+    this.prompts.close();
     this.watcher?.end();
     this.clearInterceptTimers();
     this.pending = undefined;

@@ -439,6 +439,7 @@ function swappingAgent(seconds: number): string {
 /** The session's internals a test may look at or break. */
 interface Internals {
   screen: ScreenModel;
+  pty: { kill(): void };
 }
 
 function internals(session: AgentSession): Internals {
@@ -830,5 +831,35 @@ describe("AgentSession phone prompts", () => {
     releases.shift()!(true);
     await socket.until(() => socket.joined().includes("prompted:[p7]"));
     session.stop();
+  }, 10000);
+
+  it.each(["stop", "exit"] as const)("drops prompts waiting behind an unsettled screen once the session ends (%s)", async (end) => {
+    const socket = new FakeSocket();
+    const reader = `stty sane; while read -r line; do printf 'prompted:[%s]\\n' "$line"; done`;
+    const session = dialogSession("claude", reader, socket);
+    session.start();
+    await pause(300);
+    const screen = internals(session).screen;
+    // Every prompt's wait for the screen to settle is held until the test releases it.
+    const releases: Array<(settled: boolean) => void> = [];
+    screen.whenSettled = () => new Promise<boolean>((resolve) => releases.push(resolve));
+    for (const text of ["p1", "p2", "p3", "p4"]) prompt(socket, text);
+    await socket.until(() => releases.length === 1);
+    if (end === "stop") {
+      session.stop();
+    } else {
+      // The agent exits on its own: no line reaches it, its EOF ends the reader loop.
+      internals(session).pty.kill();
+      await socket.until((sent) => sent.some((e) => e.event === "SESSION_ENDED"));
+    }
+    // The prompt being delivered finds the session gone; the ones behind it never wait at all.
+    releases.shift()!(true);
+    await pause(200);
+    expect(releases).toEqual([]);
+    // A prompt arriving afterwards is ignored outright.
+    prompt(socket, "p5");
+    await pause(100);
+    expect(releases).toEqual([]);
+    expect(socket.joined()).not.toContain("prompted:");
   }, 10000);
 });
