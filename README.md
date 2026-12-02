@@ -72,7 +72,6 @@ The phone then lists that machine and every agent its daemon is running
 (`cadero claude`, `cadero codex`, `cadero opencode`) — tap one to watch it
 live and send prompts. Run `cadero pair` again to add another phone, and
 `cadero pair --rotate` to revoke every phone (they must scan the new code).
-If the camera can't read the QR, `cadero pair --large` prints a bigger one.
 `cadero start` does the same in one step: it pairs the machine on first use
 (one QR; press Enter once you have scanned it) and runs the agent through the
 daemon like `cadero claude`. `cadero start --session` keeps the old
