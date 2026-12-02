@@ -92,6 +92,7 @@ Usage:
   cadero pair [options]                 Pair your phone with this machine (once; shows every daemon session)
     --name <label>                           Machine name shown on the phone (default: hostname)
     --rotate                                 New machine key and room; phones must pair again
+    --large                                  Print a bigger QR (for cameras that can't read the normal one)
     --relay-url <url>                        Relay base URL (default: https://cadero.dev; or set CADERO_RELAY_URL)
   cadero claude|codex|opencode [args…]  Run the agent through the Cadero daemon (args passed through)
   cadero attach [id]                    Reattach this terminal to a running session
@@ -220,10 +221,12 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       return 1;
     }
     let rotate = false;
+    let large = false;
     let name: string | undefined;
     let relayOverride: string | undefined;
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--rotate") rotate = true;
+      else if (rest[i] === "--large") large = true;
       else if (rest[i] === "--name") name = rest[++i]?.trim();
       else if (rest[i] === "--relay-url") relayOverride = rest[++i]?.replace(/\/+$/, "");
     }
@@ -246,8 +249,9 @@ export async function runCli(argv: string[], opts: RunOptions = {}): Promise<num
       machine = { ...machine, label: name.slice(0, 64) };
       await saveMachine(caderoDir, machine);
     }
-    await printPairingQr(out, machinePairingPayload(machine), opts.isTTY ?? process.stdout.isTTY ?? false);
+    await printPairingQr(out, machinePairingPayload(machine), opts.isTTY ?? process.stdout.isTTY ?? false, { large });
     out(`Scan with the Cadero app to add "${machine.label}". Relay: ${machine.relayUrl}`);
+    if (!large) out("Camera can't read it? Run `cadero pair --large` for a bigger QR.");
     if (rotated) out("Phones paired before must scan this new code.");
     // Bring the daemon up (or tell the running one) so the phone sees this
     // machine right away. Pairing itself succeeded either way, but the user
