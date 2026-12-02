@@ -3,7 +3,6 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { parsePairingPayload, type ParsedPairing } from "@cadero/protocol";
-import { decodeQrFromImageData } from "../pairing/scanQr";
 import { createCameraScanner, type CameraScanner } from "../pairing/camera";
 import {
   defaultSessionStore,
@@ -188,15 +187,17 @@ export function CaderoApp({
     const scanner = createCameraScanner(video);
     scannerRef.current = scanner;
     try {
-      await scanner.start((imageData) => {
+      await scanner.start((text) => {
+        let parsed: ParsedPairing;
         try {
-          const parsed = decodeQrFromImageData(imageData);
-          scanner.stop();
-          setScanning(false);
-          void startSession(parsed);
+          parsed = parsePairingPayload(text);
         } catch {
-          /* frame without a readable QR: keep scanning */
+          return false; /* some other QR in view: keep scanning */
         }
+        scanner.stop();
+        setScanning(false);
+        void startSession(parsed);
+        return true;
       });
     } catch {
       setScanning(false);
