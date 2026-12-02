@@ -122,11 +122,12 @@ describe("machine pairing end to end", () => {
       t: "create",
       agent: "claude",
       command: "/bin/bash",
-      // WINCH prints the pty size so the desk-first rule is observable; the loop keeps read
-      // from being cut short by the trapped signal.
+      // WINCH prints the pty size so the desk-first rule is observable. Linux bash restarts a
+      // blocked read on SIGWINCH and runs the trap only once read returns, so read times out
+      // every second to let a pending trap run.
       args: [
         "-c",
-        `trap 'echo "size=$(stty size)"' WINCH; echo agent-ready; while true; do if read -r l; then echo "phone-said=[$l]"; [ "$l" = bye ] && exit 6; fi; done`,
+        `trap 'echo "size=$(stty size)"' WINCH; echo agent-ready; while true; do if read -r -t 1 l; then echo "phone-said=[$l]"; [ "$l" = bye ] && exit 6; fi; done`,
       ],
       cwd: "/tmp",
       env: BASH_ENV,

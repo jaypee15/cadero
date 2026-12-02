@@ -218,7 +218,8 @@ describe("MachineBridge", () => {
     const sessions = new Map<string, HostedSession>();
     const s = bash(
       "s_cccccc",
-      `trap 'echo "size=$(stty size)"' WINCH; echo ready; while true; do if read -r l; then echo "got=[$l]"; fi; done`,
+      // Linux bash runs a WINCH trap only once a blocked read returns, so read times out often.
+      `trap 'echo "size=$(stty size)"' WINCH; echo ready; while true; do if read -r -t 1 l; then echo "got=[$l]"; fi; done`,
     );
     sessions.set(s.id, s);
     const socket = new FakeSocket();
